@@ -1,7 +1,7 @@
 <template>
   <div>
     <el-row :gutter="16">
-      <el-col :span="6" v-for="c in cards" :key="c.label">
+      <el-col :xs="12" :sm="12" :md="6" v-for="c in cards" :key="c.label">
         <el-card>
           <div class="stat">
             <div class="num">{{ c.value }}</div>

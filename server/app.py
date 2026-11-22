@@ -86,10 +86,11 @@ def check_key():
     try:
         key = _normalize_license_key(_clean_text(data, "key", 512))
         client_version = _clean_text(data, "version", 32)
-        if _version_tuple(client_version) < _version_tuple(config.MIN_CLIENT_VERSION):
+        min_version = db.get_min_client_version() or config.MIN_CLIENT_VERSION
+        if _version_tuple(client_version) < _version_tuple(min_version):
             return _json({
                 "status": "fail",
-                "msg": f"当前版本已停止使用，请升级到 V{config.MIN_CLIENT_VERSION} 或更高版本",
+                "msg": f"当前版本已停止使用，请升级到 V{min_version} 或更高版本",
             })
     except ValueError as exc:
         return _json({"status": "fail", "msg": str(exc)}, 400)
@@ -155,10 +156,19 @@ def health():
     return _json({"status": "error", "msg": "database unavailable"}, 503)
 
 
+@app.route("/announcements", methods=["GET"])
+def public_announcements():
+    """客户端拉取已发布公告（最新在前，无需鉴权）。"""
+    rows = db.list_public_announcements()
+    return _json({"status": "ok", "rows": rows})
+
+
 @app.route("/logs", methods=["GET"])
 def logs_html():
-    """简易 HTML 兜底查看（后台 SPA 已取代，保留最小版）。"""
-    if config.LOG_VIEW_KEY and request.args.get("key") != config.LOG_VIEW_KEY:
+    """简易 HTML 兜底查看（后台 SPA 已取代，默认关闭）。"""
+    if not config.LOG_VIEW_KEY:
+        return "该页面已停用", 404
+    if request.args.get("key") != config.LOG_VIEW_KEY:
         return "无权访问", 403
     from html import escape
 
@@ -227,6 +237,26 @@ def api_put_key():
     if not new_key:
         return _json({"status": "fail", "msg": "密钥不能为空"}, 400)
     db.set_license_key(new_key, g.admin_username)
+    return _json({"status": "ok", "msg": "已修改"})
+
+
+@app.route("/api/version", methods=["GET"])
+@auth.login_required
+def api_get_version():
+    min_version = db.get_min_client_version() or config.MIN_CLIENT_VERSION
+    return _json({"status": "ok", "min_client_version": min_version})
+
+
+@app.route("/api/version", methods=["PUT"])
+@auth.login_required
+def api_put_version():
+    data = request.get_json(silent=True) or {}
+    try:
+        min_version = _clean_text(data, "min_client_version", 32)
+        _version_tuple(min_version)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    db.set_min_client_version(min_version, g.admin_username)
     return _json({"status": "ok", "msg": "已修改"})
 
 
@@ -310,6 +340,68 @@ def api_update_ban(ban_id):
 def api_delete_ban(ban_id):
     if not db.delete_ban(ban_id):
         return _json({"status": "fail", "msg": "封禁记录不存在"}, 404)
+    return _json({"status": "ok"})
+
+
+@app.route("/api/announcements", methods=["GET"])
+@auth.login_required
+def api_list_announcements():
+    page = max(1, request.args.get("page", 1, type=int))
+    page_size = min(100, max(1, request.args.get("page_size", 20, type=int)))
+    total, rows = db.list_announcements(page, page_size)
+    return _json({"status": "ok", "total": total, "page": page, "rows": rows})
+
+
+@app.route("/api/announcements", methods=["POST"])
+@auth.login_required
+def api_add_announcement():
+    data = request.get_json(silent=True) or {}
+    try:
+        title = _clean_text(data, "title", 255)
+        content = _clean_text(data, "content", 20000)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if not title:
+        return _json({"status": "fail", "msg": "标题不能为空"}, 400)
+    if not content:
+        return _json({"status": "fail", "msg": "内容不能为空"}, 400)
+    is_published_flag = data.get("is_published", True)
+    if not isinstance(is_published_flag, bool):
+        return _json({"status": "fail", "msg": "is_published 必须为布尔值"}, 400)
+    announcement_id = db.add_announcement(
+        title, content, 1 if is_published_flag else 0, g.admin_username
+    )
+    return _json({"status": "ok", "id": announcement_id})
+
+
+@app.route("/api/announcements/<int:announcement_id>", methods=["PUT"])
+@auth.login_required
+def api_update_announcement(announcement_id):
+    data = request.get_json(silent=True) or {}
+    fields = {}
+    try:
+        if "title" in data:
+            fields["title"] = _clean_text(data, "title", 255)
+        if "content" in data:
+            fields["content"] = _clean_text(data, "content", 20000)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if "is_published" in data:
+        if not isinstance(data["is_published"], bool):
+            return _json({"status": "fail", "msg": "is_published 必须为布尔值"}, 400)
+        fields["is_published"] = 1 if data["is_published"] else 0
+    if not fields:
+        return _json({"status": "fail", "msg": "没有可更新字段"}, 400)
+    if not db.update_announcement(announcement_id, **fields):
+        return _json({"status": "fail", "msg": "公告不存在"}, 404)
+    return _json({"status": "ok"})
+
+
+@app.route("/api/announcements/<int:announcement_id>", methods=["DELETE"])
+@auth.login_required
+def api_delete_announcement(announcement_id):
+    if not db.delete_announcement(announcement_id):
+        return _json({"status": "fail", "msg": "公告不存在"}, 404)
     return _json({"status": "ok"})
 
 

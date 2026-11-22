@@ -54,6 +54,7 @@ def test_booking_log_normalizes_allowed_fields(client, monkeypatch):
 def test_check_key_ignores_invisible_copy_paste_characters(client, monkeypatch):
     monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
     monkeypatch.setattr(app_module.db, "get_license_key", lambda: "valid-key")
+    monkeypatch.setattr(app_module.db, "get_min_client_version", lambda: "")
 
     response = client.post("/check_key", json={
         "key": "\ufeff valid\u200b-key \n",
@@ -66,7 +67,7 @@ def test_check_key_ignores_invisible_copy_paste_characters(client, monkeypatch):
 
 def test_check_key_rejects_old_client_version(client, monkeypatch):
     monkeypatch.setattr(app_module.db, "get_license_key", lambda: "valid-key")
-    monkeypatch.setattr(app_module.config, "MIN_CLIENT_VERSION", "6.0")
+    monkeypatch.setattr(app_module.db, "get_min_client_version", lambda: "6.0")
 
     response = client.post("/check_key", json={
         "key": "valid-key",
@@ -80,11 +81,33 @@ def test_check_key_rejects_old_client_version(client, monkeypatch):
 
 def test_check_key_rejects_missing_client_version(client, monkeypatch):
     monkeypatch.setattr(app_module.db, "get_license_key", lambda: "valid-key")
+    monkeypatch.setattr(app_module.db, "get_min_client_version", lambda: "")
 
     response = client.post("/check_key", json={"key": "valid-key"})
 
     assert response.status_code == 400
     assert response.get_json()["status"] == "fail"
+
+
+def test_get_version_returns_min(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
+    monkeypatch.setattr(app_module.db, "get_min_client_version", lambda: "6.5")
+    token = app_module.auth.make_token("admin")
+
+    response = client.get("/api/version", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    assert response.get_json()["min_client_version"] == "6.5"
+
+
+def test_put_version_rejects_bad_format(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
+    token = app_module.auth.make_token("admin")
+
+    response = client.put("/api/version", json={"min_client_version": "not-a-version"},
+                          headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 400
 
 
 def test_database_rows_serialize_temporal_types():
@@ -99,5 +122,33 @@ def test_database_rows_serialize_temporal_types():
         "begin": "08:00",
         "created_at": "2026-09-13 08:01:02",
     }
+
+
+def test_public_announcements_returns_rows(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.db,
+        "list_public_announcements",
+        lambda: [{"id": 1, "title": "测试公告", "content": "内容", "created_at": "2026-11-22 10:00:00"}],
+    )
+
+    response = client.get("/announcements")
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"
+    assert response.get_json()["rows"][0]["title"] == "测试公告"
+
+
+def test_add_announcement_rejects_empty_title(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
+    monkeypatch.setattr(app_module.db, "get_admin", lambda u: None)
+    token = app_module.auth.make_token("admin")
+
+    response = client.post(
+        "/api/announcements",
+        json={"title": "", "content": "内容"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 400
 
 

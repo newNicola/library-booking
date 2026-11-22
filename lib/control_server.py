@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from . import __version__
 from .api_client import _resp_json
 
 if TYPE_CHECKING:
@@ -22,7 +23,8 @@ KEY_SERVER = f"{CONTROL_SERVER}/check_key"
 HEALTH_SERVER = f"{CONTROL_SERVER}/health"
 LOG_SERVER = f"{CONTROL_SERVER}/log_booking"
 BAN_SERVER = f"{CONTROL_SERVER}/check_ban"
-CLIENT_VERSION = "6.0"
+ANNOUNCEMENTS_SERVER = f"{CONTROL_SERVER}/announcements"
+CLIENT_VERSION = __version__
 
 
 def normalize_license_key(value: str) -> str:
@@ -33,11 +35,17 @@ def normalize_license_key(value: str) -> str:
     )
 
 
+_SESSION = requests.Session()
+_SESSION.trust_env = False
+
+
 def _request(method: str, url: str, **kwargs) -> requests.Response:
-    """Send a direct request to our control server without environment proxies."""
-    session = requests.Session()
-    session.trust_env = False
-    return session.request(method, url, **kwargs)
+    """Send a direct request to our control server without environment proxies.
+
+    Reuses a module-level session for connection keep-alive. Requests are
+    stateless, so the shared session is safe across the worker threads.
+    """
+    return _SESSION.request(method, url, **kwargs)
 
 
 def verify_key(key: str) -> tuple[bool, str]:
@@ -112,5 +120,19 @@ def report_booking(api: "APIClient", sub_floor: dict, seat: "SeatInfo",
             log.warning("booking report failed", exc_info=True)
 
     threading.Thread(target=send, daemon=True).start()
+
+
+def get_announcements() -> tuple[bool, list[dict]]:
+    """Fetch published announcements (latest first) from the control server."""
+    try:
+        response = _request("GET", ANNOUNCEMENTS_SERVER, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("status") == "ok":
+            return True, data.get("rows", [])
+        return False, []
+    except (requests.RequestException, ValueError):
+        log.warning("fetch announcements failed", exc_info=True)
+        return False, []
 
 

@@ -86,10 +86,13 @@ function onPage(p) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .filters {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 .pager {
   margin-top: 12px;

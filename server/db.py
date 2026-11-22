@@ -83,6 +83,18 @@ def init_db() -> None:
           KEY idx_active (is_active)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS announcements (
+          id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+          title        VARCHAR(255) NOT NULL,
+          content      TEXT         NOT NULL,
+          is_published TINYINT(1)   NOT NULL DEFAULT 1,
+          created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at   DATETIME     NULL,
+          created_by   VARCHAR(64)  NULL,
+          KEY idx_published (is_published, id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
     with engine.begin() as conn:
         for stmt in ddl:
@@ -101,6 +113,20 @@ def init_db() -> None:
                 {"v": config.LICENSE_KEY},
             )
             log.info("seeded license_key from env (empty if LICENSE_KEY unset)")
+
+        # 播种最低客户端版本：无 min_client_version 行时，用环境变量兜底
+        row = conn.execute(
+            text("SELECT config_value FROM app_config WHERE config_key='min_client_version'")
+        ).first()
+        if row is None:
+            conn.execute(
+                text(
+                    "INSERT INTO app_config (config_key, config_value, updated_by) "
+                    "VALUES ('min_client_version', :v, 'system')"
+                ),
+                {"v": config.MIN_CLIENT_VERSION},
+            )
+            log.info("seeded min_client_version from env")
 
         # 播种管理员：admins 表为空且设置了 ADMIN_USERNAME/PASSWORD
         if config.ADMIN_USERNAME and config.ADMIN_PASSWORD:
@@ -159,6 +185,26 @@ def set_license_key(value: str, updated_by: str) -> None:
             text(
                 "INSERT INTO app_config (config_key, config_value, updated_by) "
                 "VALUES ('license_key', :v, :by) "
+                "ON DUPLICATE KEY UPDATE config_value=:v, updated_by=:by"
+            ),
+            {"v": value, "by": updated_by},
+        )
+
+
+def get_min_client_version() -> str:
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT config_value FROM app_config WHERE config_key='min_client_version'")
+        ).first()
+        return (row[0] if row else "") or ""
+
+
+def set_min_client_version(value: str, updated_by: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO app_config (config_key, config_value, updated_by) "
+                "VALUES ('min_client_version', :v, :by) "
                 "ON DUPLICATE KEY UPDATE config_value=:v, updated_by=:by"
             ),
             {"v": value, "by": updated_by},
@@ -321,6 +367,73 @@ def delete_ban(ban_id: int) -> bool:
     """软删：置 is_active=0。"""
     with engine.begin() as conn:
         result = conn.execute(text("UPDATE bans SET is_active=0 WHERE id=:id"), {"id": ban_id})
+        return result.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# 公告
+# ---------------------------------------------------------------------------
+
+def list_public_announcements(limit: int = 100) -> list:
+    """已发布公告，最新在前（供客户端拉取）。"""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, title, content, created_at, updated_at "
+                "FROM announcements WHERE is_published=1 "
+                "ORDER BY id DESC LIMIT :limit"
+            ),
+            {"limit": limit},
+        ).mappings().all()
+        return [_serialize_row(r) for r in rows]
+
+
+def list_announcements(page: int, page_size: int) -> tuple:
+    """全部公告（含未发布），分页，最新在前。返回 (total, rows)。"""
+    with engine.connect() as conn:
+        total = conn.execute(text("SELECT COUNT(*) FROM announcements")).scalar()
+        offset = (page - 1) * page_size
+        rows = conn.execute(
+            text(
+                "SELECT id, title, content, is_published, created_at, updated_at, created_by "
+                "FROM announcements ORDER BY id DESC LIMIT :limit OFFSET :offset"
+            ),
+            {"limit": page_size, "offset": offset},
+        ).mappings().all()
+        return total, [_serialize_row(r) for r in rows]
+
+
+def add_announcement(title: str, content: str, is_published: int, created_by: str) -> int:
+    with engine.begin() as conn:
+        result = conn.execute(
+            text(
+                "INSERT INTO announcements (title, content, is_published, created_by) "
+                "VALUES (:t, :c, :p, :by)"
+            ),
+            {"t": title, "c": content, "p": is_published, "by": created_by},
+        )
+        return result.lastrowid
+
+
+def update_announcement(announcement_id: int, **fields) -> bool:
+    allowed = {"title", "content", "is_published"}
+    sets = [f"{k}=:{k}" for k in fields if k in allowed]
+    if not sets:
+        return False
+    params = {k: v for k, v in fields.items() if k in allowed}
+    params["id"] = announcement_id
+    with engine.begin() as conn:
+        result = conn.execute(
+            text(f"UPDATE announcements SET {', '.join(sets)} WHERE id=:id"), params
+        )
+        return result.rowcount > 0
+
+
+def delete_announcement(announcement_id: int) -> bool:
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("DELETE FROM announcements WHERE id=:id"), {"id": announcement_id}
+        )
         return result.rowcount > 0
 
 

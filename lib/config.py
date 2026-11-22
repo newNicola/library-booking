@@ -23,6 +23,8 @@ _LEGACY_CONFIG_DIR = (
 )
 LEGACY_CONFIG_FILE = os.path.join(_LEGACY_CONFIG_DIR, "config.json")
 
+MAX_DATE_RANGE_DAYS = 15
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "date_range_days": 7,
     "time_slots": [
@@ -34,15 +36,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         {"label": "18:20-20:19", "begin": "18:20", "end": "20:19"},
         {"label": "20:20-22:00", "begin": "20:20", "end": "22:00"},
     ],
-    "auto_grab_interval_ms": 2000,
-    "auto_grab_time_slot_index": 0,
-    "preferred_floor_index": -1,
+    "default_time_slot_index": 0,
     "show_only_available": True,
     "window_width": 1000,
     "window_height": 700,
     "window_x": None,
     "window_y": None,
-    "theme": "flatly",
 }
 
 
@@ -56,7 +55,7 @@ def _load() -> Dict[str, Any]:
                 raise ValueError("config root must be an object")
             merged = deepcopy(DEFAULT_CONFIG)
             merged.update(saved)
-            merged["date_range_days"] = min(30, max(1, int(merged["date_range_days"])))
+            merged["date_range_days"] = min(MAX_DATE_RANGE_DAYS, max(1, int(merged["date_range_days"])))
             if not isinstance(merged.get("time_slots"), list) or not merged["time_slots"]:
                 merged["time_slots"] = deepcopy(DEFAULT_CONFIG["time_slots"])
             if source != CONFIG_FILE:
@@ -90,16 +89,8 @@ class Config:
         return self._data.get("time_slots", DEFAULT_CONFIG["time_slots"])
 
     @property
-    def auto_grab_interval_ms(self) -> int:
-        return self._data.get("auto_grab_interval_ms", 2000)
-
-    @property
-    def auto_grab_time_slot_index(self) -> int:
-        return self._data.get("auto_grab_time_slot_index", 0)
-
-    @property
-    def preferred_floor_index(self) -> int:
-        return self._data.get("preferred_floor_index", -1)
+    def default_time_slot_index(self) -> int:
+        return self._data.get("default_time_slot_index", 0)
 
     @property
     def show_only_available(self) -> bool:
@@ -121,33 +112,17 @@ class Config:
     def window_y(self) -> Optional[int]:
         return self._data.get("window_y")
 
-    @property
-    def theme(self) -> str:
-        return self._data.get("theme", "flatly")
-
     # -- setters (persist immediately) --
     def set_date_range_days(self, value: int) -> None:
-        self._data["date_range_days"] = min(30, max(1, int(value)))
+        self._data["date_range_days"] = min(MAX_DATE_RANGE_DAYS, max(1, int(value)))
         _save(self._data)
 
-    def set_auto_grab_interval_ms(self, value: int) -> None:
-        self._data["auto_grab_interval_ms"] = value
-        _save(self._data)
-
-    def set_auto_grab_time_slot_index(self, value: int) -> None:
-        self._data["auto_grab_time_slot_index"] = value
-        _save(self._data)
-
-    def set_preferred_floor_index(self, value: int) -> None:
-        self._data["preferred_floor_index"] = value
+    def set_default_time_slot_index(self, value: int) -> None:
+        self._data["default_time_slot_index"] = value
         _save(self._data)
 
     def set_show_only_available(self, value: bool) -> None:
         self._data["show_only_available"] = value
-        _save(self._data)
-
-    def set_theme(self, value: str) -> None:
-        self._data["theme"] = value
         _save(self._data)
 
     def set_window_geometry(self, width: int, height: int, x: Optional[int], y: Optional[int]) -> None:

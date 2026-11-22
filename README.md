@@ -1,4 +1,4 @@
-# 数图预约 V6.0 - 河北农业大学图书馆座位预约工具
+# 数图预约 V6.5 - 河北农业大学图书馆座位预约工具
 
 ## 快速开始
 
@@ -18,6 +18,7 @@ python main.py
 - **座位筛选** — 可即时切换“仅显示可用座位”，偏好会自动保存
 - **预约记录** — 查看指定日期的预约记录，支持单条 / 批量取消
 - **服务端联动** — 启动时校验授权密钥（服务端有最低客户端版本校验），提交预约前查询封禁状态，预约成功后上报日志
+- **公告查看** — 一键查看最新与历史公告
 
 ## 依赖
 
@@ -37,14 +38,17 @@ python main.py
 ├── main.py                  # 入口（密钥对话框 → 主界面）
 ├── lib/
 │   ├── config.py            # 配置管理
-│   ├── api_client.py        # e-hall API 客户端
-│   ├── async_api.py         # 线程化 API 封装（供 GUI 调用）
-│   ├── control_server.py    # 控制服务端通信（密钥/封禁/日志上报）
-│   ├── storage.py           # 应用数据目录与敏感 JSON 存取
-│   ├── app_logging.py       # 日志配置
-│   ├── sub_floor_fallback.py# 分区回退逻辑
-│   └── gui.py               # GUI 主界面
-├── server/                  # Flask + MySQL + Vue3 控制服务端（见 server/README.md）
+│   ├── api_client.py        # API 客户端
+│   ├── async_api.py         # 后台线程适配器
+│   ├── control_server.py    # 授权/封禁/日志服务通信
+│   ├── storage.py           # 数据目录与加密 JSON 读写
+│   ├── app_logging.py       # 滚动日志
+│   ├── sub_floor_fallback.py# 分区兜底映射
+│   ├── widgets.py           # 日志面板 / 状态栏 / 座位网格
+│   ├── booking_flow.py      # 批量预约状态机
+│   ├── dialogs.py           # 密钥验证弹窗
+│   └── gui.py               # GUI 主界面 (BookingApp)
+├── server/                  # 授权/日志/后台管理服务端（见 server/README.md）
 │   ├── app.py               # 路由与 SPA 托管
 │   ├── db.py                # 建表与数据访问
 │   ├── auth.py              # 管理员密码哈希与 JWT

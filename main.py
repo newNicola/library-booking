@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-数图预约 V6.0 - 河北农业大学图书馆座位预约工具
+数图预约 V6.5 - 河北农业大学图书馆座位预约工具
 
 Entry point. Verifies license key, creates the APIClient, loads cookies/profile,
 then launches the GUI.
@@ -19,7 +19,7 @@ if sys.platform == "win32":
         pass
 
 from lib.app_logging import configure_logging
-from lib.gui import _build_main_app, _show_key_dialog
+from lib.dialogs import _build_main_app, _show_key_dialog
 
 configure_logging()
 

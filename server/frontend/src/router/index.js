@@ -9,8 +9,10 @@ const routes = [
     children: [
       { path: 'dashboard', name: 'dashboard', component: () => import('../views/Dashboard.vue'), meta: { title: '总览' } },
       { path: 'key', name: 'key', component: () => import('../views/Key.vue'), meta: { title: '密钥管理' } },
+      { path: 'version', name: 'version', component: () => import('../views/Version.vue'), meta: { title: '版本管理' } },
       { path: 'logs', name: 'logs', component: () => import('../views/Logs.vue'), meta: { title: '日志查看' } },
       { path: 'bans', name: 'bans', component: () => import('../views/Bans.vue'), meta: { title: '封禁管理' } },
+      { path: 'announcements', name: 'announcements', component: () => import('../views/Announcements.vue'), meta: { title: '公告管理' } },
     ],
   },
 ]

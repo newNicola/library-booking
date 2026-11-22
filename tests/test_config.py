@@ -10,7 +10,7 @@ def test_config_clamps_date_range(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "CONFIG_FILE", str(path))
     monkeypatch.setattr(config, "LEGACY_CONFIG_FILE", str(tmp_path / "missing.json"))
 
-    assert config.Config().date_range_days == 30
+    assert config.Config().date_range_days == config.MAX_DATE_RANGE_DAYS
 
 
 def test_config_recovers_from_invalid_json(monkeypatch, tmp_path):

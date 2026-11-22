@@ -4,7 +4,6 @@ GUI module for 数图预约 -- Hebei Agricultural University Library Seat Booker
 Built on tkinter + ttkbootstrap for modern themed widgets.
 """
 
-import math
 import logging
 import queue
 import re
@@ -18,454 +17,18 @@ import ttkbootstrap as ttkb
 from ttkbootstrap.constants import *
 from ttkbootstrap.dialogs import Messagebox
 
-from .config import Config
 from .api_client import APIClient, FloorInfo, SeatInfo, ViolationInfo, COOKIES_FILE, PROFILE_FILE
 from .async_api import ThreadedAPIClient
-from .control_server import is_banned, report_booking, verify_key
+from .booking_flow import _BatchBooker
+from .config import Config, MAX_DATE_RANGE_DAYS
+from .control_server import get_announcements, is_banned, report_booking
 from .storage import write_sensitive_json
+from .widgets import APP_THEME, PALETTE, LogPanel, SeatGrid, StatusBar
 
 
 # Alias for shorter usage
 MB = Messagebox
 log = logging.getLogger(__name__)
-APP_THEME = "flatly"
-PALETTE = {
-    "background": "#F5F7FA",
-    "surface": "#FFFFFF",
-    "text": "#1F2937",
-    "muted": "#667085",
-    "border": "#D9E0E8",
-    "primary": "#356AE6",
-    "primary_active": "#2858C7",
-    "success": "#21875A",
-    "warning": "#B26A16",
-    "danger": "#C74652",
-}
-
-
-# ---------------------------------------------------------------------------
-# Key Verification
-# ---------------------------------------------------------------------------
-
-
-
-def _show_key_dialog():
-    """Show key verification window. Returns the ttkb.Window on success, None on cancel."""
-    root = ttkb.Window(themename=APP_THEME, title="密钥验证")
-    root.resizable(False, False)
-
-    # Center on screen
-    w, h = 440, 260
-    root.update_idletasks()
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    x = (sw - w) // 2
-    y = (sh - h) // 2
-    root.geometry(f"{w}x{h}+{x}+{y}")
-
-    style = ttkb.Style()
-    style.configure("KeyTitle.TLabel", font=("Microsoft YaHei UI", 16, "bold"))
-    root.configure(background=PALETTE["background"])
-    style.configure("TFrame", background=PALETTE["background"])
-    style.configure("TLabel", background=PALETTE["background"], foreground=PALETTE["text"])
-    style.configure("KeyHint.TLabel", font=("Microsoft YaHei UI", 9), foreground=PALETTE["muted"])
-    style.configure("Key.TLabel", font=("Microsoft YaHei UI", 9))
-    style.configure("Key.TButton", font=("Microsoft YaHei UI", 9), padding=(14, 7))
-
-    frm = ttk.Frame(root, padding=(28, 22))
-    frm.pack(fill=BOTH, expand=True)
-
-    ttkb.Label(frm, text="欢迎使用数图预约", style="KeyTitle.TLabel").pack(anchor=W)
-    ttkb.Label(frm, text="请输入授权密钥以验证使用权限",
-               style="KeyHint.TLabel").pack(anchor=W, pady=(2, 16))
-
-    key_var = tk.StringVar()
-    entry = ttkb.Entry(frm, textvariable=key_var, show="•", font=("Microsoft YaHei UI", 10))
-    entry.pack(fill=X, ipady=5)
-    entry.focus_set()
-
-    reveal_var = tk.BooleanVar(value=False)
-
-    def _toggle_reveal() -> None:
-        entry.config(show="" if reveal_var.get() else "•")
-
-    ttk.Checkbutton(frm, text="显示密钥", variable=reveal_var,
-                    command=_toggle_reveal).pack(anchor=W, pady=(7, 0))
-
-    result = {"ok": False}
-    verify_results: queue.Queue = queue.Queue()
-
-    status_var = tk.StringVar(value="")
-    ttkb.Label(frm, textvariable=status_var, style="KeyHint.TLabel").pack(anchor=W, pady=(5, 0))
-
-    def _poll_result() -> None:
-        try:
-            ok, msg = verify_results.get_nowait()
-        except queue.Empty:
-            root.after(50, _poll_result)
-            return
-        button.config(state=tk.NORMAL)
-        entry.config(state=tk.NORMAL)
-        status_var.set("")
-        if ok:
-            result["ok"] = True
-            root.quit()
-        else:
-            MB.show_error("验证失败", msg, parent=root)
-            entry.delete(0, tk.END)
-            entry.focus_set()
-
-    def _submit():
-        k = key_var.get().strip()
-        if not k:
-            return
-        button.config(state=tk.DISABLED)
-        entry.config(state=tk.DISABLED)
-        status_var.set("正在验证…")
-        threading.Thread(
-            target=lambda: verify_results.put(verify_key(k)),
-            daemon=True,
-        ).start()
-
-    def _on_enter(_e=None):
-        _submit()
-
-    entry.bind("<Return>", _on_enter)
-
-    btn_frame = ttk.Frame(frm)
-    btn_frame.pack(fill=X, pady=(14, 0))
-
-    button = ttkb.Button(btn_frame, text="验证并继续", command=_submit, style="Key.TButton")
-    button.pack(side=tk.RIGHT)
-    ttkb.Button(btn_frame, text="取消", command=root.destroy,
-                style="Key.TButton").pack(side=tk.RIGHT, padx=(0, 8))
-
-    root.after(50, _poll_result)
-    root.mainloop()
-
-    if not result["ok"]:
-        root.destroy()
-        return None
-
-    # Clear all key-dialog widgets so the root is ready for the main UI
-    for child in root.winfo_children():
-        child.destroy()
-    root.resizable(True, True)
-    return root
-
-
-def _build_main_app(root) -> "BookingApp":
-    """Build the main BookingApp reusing the existing root window."""
-    return BookingApp(root)
-
-
-# ---------------------------------------------------------------------------
-# Threaded API wrapper
-# ---------------------------------------------------------------------------
-
-
-class LogPanel(ttk.Frame):
-    """Scrollable log text area."""
-
-    def __init__(self, master, **kwargs) -> None:
-        super().__init__(master, **kwargs)
-        txt_frame = ttk.Frame(self)
-        txt_frame.pack(side=TOP, fill=BOTH, expand=True)
-        self.log_text = tk.Text(txt_frame, wrap=tk.WORD, state=tk.DISABLED,
-                                font=("Microsoft YaHei UI", 9),
-                                bg="#F8FAFC", fg="#344054",
-                                insertbackground=PALETTE["primary"],
-                                selectbackground="#DCE7FF",
-                                relief=tk.FLAT, borderwidth=0,
-                                highlightthickness=1, highlightbackground=PALETTE["border"],
-                                padx=10, pady=8,
-                                spacing1=1, spacing3=2)
-        self.log_text.tag_configure("success", foreground=PALETTE["success"])
-        self.log_text.tag_configure("error", foreground=PALETTE["danger"])
-        self.log_text.tag_configure("warning", foreground=PALETTE["warning"])
-        self.log_text.tag_configure("muted", foreground=PALETTE["muted"])
-        scrollbar = ttk.Scrollbar(txt_frame, orient=VERTICAL, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=scrollbar.set)
-        self.log_text.pack(side=LEFT, fill=BOTH, expand=True)
-        scrollbar.pack(side=RIGHT, fill=Y)
-
-    def append(self, msg: str) -> None:
-        self.log_text.configure(state=tk.NORMAL)
-        lowered = msg.lower()
-        if any(word in lowered for word in ("失败", "错误", "异常", "过期")):
-            tag = "error"
-        elif any(word in lowered for word in ("成功", "已保存", "已加载", "获取到")):
-            tag = "success"
-        elif any(word in lowered for word in ("等待", "正在", "请先", "提示")):
-            tag = "warning"
-        else:
-            tag = "muted"
-        self.log_text.insert(tk.END, msg + "\n", tag)
-        line_count = int(self.log_text.index("end-1c").split(".")[0])
-        if line_count > 400:
-            self.log_text.delete("1.0", f"{line_count - 350}.0")
-        self.log_text.see(tk.END)
-        self.log_text.configure(state=tk.DISABLED)
-
-    def clear(self) -> None:
-        self.log_text.configure(state=tk.NORMAL)
-        self.log_text.delete("1.0", tk.END)
-        self.log_text.configure(state=tk.DISABLED)
-
-
-# ---------------------------------------------------------------------------
-# Status Bar
-# ---------------------------------------------------------------------------
-
-class StatusBar(ttk.Frame):
-    """Bottom status bar."""
-
-    def __init__(self, master, **kwargs) -> None:
-        super().__init__(master, **kwargs)
-        self.violation_label = ttk.Label(self, text="违约额度  --", style="StatusMuted.TLabel")
-        self.step_label = ttk.Label(self, text="●  就绪", style="StatusActive.TLabel")
-        self.status_label = ttk.Label(self, text="", foreground=PALETTE["text"])
-        self.by_label = ttk.Label(
-            self, text="数图预约 · V6.0 · by nicola", style="StatusMuted.TLabel"
-        )
-        self.violation_label.pack(side=LEFT, padx=(14, 0), pady=7)
-        self.step_label.pack(side=LEFT, padx=(22, 0), pady=7)
-        self.status_label.pack(side=RIGHT, padx=(0, 14), pady=7)
-        self.by_label.pack(side=RIGHT, padx=(0, 12), pady=7)
-
-    def set_violations(self, remain: int, total: int) -> None:
-        self.violation_label.config(text=f"违约额度  {remain}/{total}")
-
-    def set_step(self, step: str) -> None:
-        self.step_label.config(text=f"●  {step}")
-
-    def set_status(self, msg: str, color: str = PALETTE["text"]) -> None:
-        self.status_label.config(text=msg, foreground=color)
-
-
-# ---------------------------------------------------------------------------
-# Seat Grid Widget
-# ---------------------------------------------------------------------------
-
-class SeatGrid(ttk.Frame):
-    """Displays seats as coloured buttons in a grid.
-
-    Uses dynamic column count and optional vertical scrolling so that
-    even very large seat inventories remain readable without going fullscreen.
-    """
-
-    # Thresholds
-    MIN_COLS = 5
-    MAX_COLS = 30
-    TARGET_BTN_PX = 90          # desired button cell width including padding
-    SCROLL_MIN_SEATS = 25       # enable scroll when visible seats exceed this
-    SCROLL_MAX_ROWS = 18        # enable scroll if rows would exceed this
-
-    def __init__(self, master, **kwargs) -> None:
-        super().__init__(master, **kwargs)
-        self._buttons: List[ttk.Button] = []
-        self._selected_idx: int = -1
-        self._seats: List[SeatInfo] = []
-        self._visible_seats: List[SeatInfo] = []
-        self._original_styles: Dict[int, str] = {}
-
-        self._grid_frame: ttk.Frame = ttk.Frame(self)
-        self._grid_frame.pack(fill=BOTH, expand=True, padx=2, pady=3)
-        self._scroll_canvas: Optional[tk.Canvas] = None
-        self._scroll_frame: Optional[ttk.Frame] = None
-        self._empty_label: Optional[ttk.Label] = None
-
-    # -- helpers ----------------------------------------------------------
-
-    def _compute_cols(self, num_seats: int) -> int:
-        """Return the number of columns for *num_seats* visible seats."""
-        # Start with a width-based estimate
-        avail = self.winfo_width()
-        if avail < 100:                       # widget not mapped yet
-            avail = 900                        # reasonable default
-        cols = max(self.MIN_COLS, avail // self.TARGET_BTN_PX)
-        cols = min(cols, self.MAX_COLS)
-
-        # If the resulting row count would be huge, force more columns
-        rows = math.ceil(num_seats / cols) if cols else num_seats
-        if rows > self.SCROLL_MAX_ROWS:
-            cols = max(cols, math.ceil(num_seats / self.SCROLL_MAX_ROWS))
-        cols = min(cols, self.MAX_COLS)
-        return cols
-
-    def _needs_scroll(self, num_seats: int, cols: int) -> bool:
-        rows = math.ceil(num_seats / cols) if cols else 0
-        return num_seats > self.SCROLL_MIN_SEATS or rows > self.SCROLL_MAX_ROWS
-
-    def _destroy_grid_container(self) -> None:
-        """Remove the old grid / scroll container so we can rebuild."""
-        if self._scroll_canvas is not None:
-            # Destroy the scrollbar+canvas parent frame together so the
-            # scrollbar's yview command doesn't fire on a dead canvas.
-            if self._scroll_canvas.winfo_exists():
-                outer = self._scroll_canvas.master
-                # Unbind events to avoid late callbacks
-                self._scroll_canvas.unbind("<Configure>")
-                outer.destroy()
-            self._scroll_canvas = None
-        if hasattr(self, '_scroll_frame') and self._scroll_frame is not None:
-            self._scroll_frame = None  # already destroyed with outer
-        if hasattr(self, '_grid_frame') and self._grid_frame is not None:
-            self._grid_frame.destroy()
-        if hasattr(self, '_grid_window_id'):
-            del self._grid_window_id
-        self._grid_frame = ttk.Frame(self)
-
-    def _on_grid_configure(self, _event) -> None:
-        """Callback: update canvas scrollregion when inner frame changes size."""
-        if self._scroll_canvas is not None:
-            self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
-
-    def _rebuild_container(self) -> None:
-        """Clean up stale scroll/inner containers when toggling modes."""
-        # Remove any scroll frame children from self
-        for child in self._grid_frame.winfo_children():
-            child.destroy()
-        self._grid_frame.destroy()
-        self._grid_frame = ttk.Frame(self)
-        self._grid_frame.pack(fill=BOTH, expand=True, padx=5, pady=3)
-        self._scroll_canvas = None
-        self._scroll_frame = None
-        if hasattr(self, '_grid_window_id'):
-            del self._grid_window_id
-
-    # -- public API -------------------------------------------------------
-
-    def set_seats(
-        self,
-        seats: List[SeatInfo],
-        show_only_available: bool = True,
-        empty_message: Optional[str] = None,
-    ) -> None:
-        self._seats = seats
-        filtered = seats if not show_only_available else [s for s in seats if s.is_available]
-        # Sort by numeric portion of seat number, then lexicographically
-        def _sort_key(s: SeatInfo) -> tuple:
-            num = s.SEAT_NUM
-            # Try parsing as int first so "002" < "010"
-            try:
-                return (0, int(num), "")
-            except ValueError:
-                return (1, 0, num)
-        self._visible_seats = sorted(filtered, key=_sort_key)
-        self._selected_idx = -1
-        self._buttons = []
-        self._original_styles = {}
-
-        num = len(self._visible_seats)
-        if num == 0:
-            self._destroy_grid_container()
-            self._grid_frame.pack(fill=BOTH, expand=True, padx=2, pady=3)
-            message = empty_message or (
-                "当前条件下没有可用座位" if seats else "选择分区、日期和时段后显示座位"
-            )
-            self._empty_label = ttk.Label(
-                self._grid_frame, text=f"◌\n{message}", style="Empty.TLabel", justify=CENTER
-            )
-            self._empty_label.pack(expand=True, pady=30)
-            self.event_generate("<<SeatSelected>>", when="tail")
-            return
-
-        cols = self._compute_cols(num)
-        do_scroll = self._needs_scroll(num, cols)
-
-        self._destroy_grid_container()
-
-        if do_scroll:
-            # Build a scrollable container
-            outer = ttk.Frame(self)
-            outer.pack(fill=BOTH, expand=True, padx=5, pady=3)
-
-            self._scroll_canvas = tk.Canvas(
-                outer, highlightthickness=0, background=PALETTE["background"]
-            )
-            vsb = ttk.Scrollbar(outer, orient=VERTICAL, command=self._scroll_canvas.yview)
-            inner = ttk.Frame(self._scroll_canvas)
-            self._scroll_frame = inner
-
-            self._scroll_canvas.configure(yscrollcommand=vsb.set)
-            self._scroll_canvas.pack(side=LEFT, fill=BOTH, expand=True)
-            vsb.pack(side=RIGHT, fill=Y)
-
-            # Store the canvas window ID separately from _grid_frame
-            self._grid_window_id = self._scroll_canvas.create_window((0, 0), window=inner, anchor="nw")
-            # Make inner frame fill the canvas width when the window resizes
-            self._scroll_canvas.bind("<Configure>",
-                                     lambda _e: self._scroll_canvas.itemconfig(self._grid_window_id, width=max(1, _e.width)))
-            # Update scroll region whenever the inner grid changes size
-            inner.bind("<Configure>",
-                       lambda _e: self._scroll_canvas.config(scrollregion=self._scroll_canvas.bbox("all")))
-
-            # Mouse-wheel scrolling support
-            def _on_mousewheel(event):
-                if self._scroll_canvas is not None:
-                    self._scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-            def _enter_scroll(_e):
-                if self._scroll_canvas is not None:
-                    self._scroll_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-            def _leave_scroll(_e):
-                if self._scroll_canvas is not None:
-                    self._scroll_canvas.unbind_all("<MouseWheel>")
-
-            self._scroll_canvas.bind("<Enter>", _enter_scroll)
-            self._scroll_canvas.bind("<Leave>", _leave_scroll)
-
-            self._grid_frame = inner
-        else:
-            self._grid_frame.pack(fill=BOTH, expand=True, padx=5, pady=3)
-
-        # --- populate buttons -----------------------------------------------
-        for idx, seat in enumerate(self._visible_seats):
-            row, col = divmod(idx, cols)
-            if seat.IS_APPLIED == "0":
-                color = "green"
-            elif seat.IS_APPLIED == "3":
-                color = "orange"
-            else:
-                color = "red"
-
-            style_name = ("Green.TButton" if color == "green"
-                          else "Danger.TButton" if color == "red"
-                          else "Warning.TButton")
-            btn = ttk.Button(self._grid_frame, text=seat.SEAT_NUM, style=style_name,
-                             command=lambda s=seat, i=idx: self._on_select(s, i),
-                             state=tk.NORMAL if seat.is_available else tk.DISABLED)
-            btn.grid(row=row, column=col, padx=3, pady=3, sticky=NSEW, ipady=3)
-            self._buttons.append(btn)
-            self._original_styles[idx] = style_name
-
-        for c in range(cols):
-            self._grid_frame.columnconfigure(c, weight=1)
-        # Rows get equal weight too so they stretch vertically
-        total_rows = math.ceil(num / cols)
-        for r in range(total_rows):
-            self._grid_frame.rowconfigure(r, weight=1)
-
-    def _on_select(self, seat: SeatInfo, btn_idx: int) -> None:
-        if 0 <= self._selected_idx < len(self._buttons):
-            prev_style = self._original_styles.get(self._selected_idx, "Toolbutton")
-            self._buttons[self._selected_idx].config(style=prev_style)
-        self._selected_idx = btn_idx
-        self._buttons[btn_idx].config(style="Selected.TButton")
-        # Notify parent so multi-day button state updates
-        self.event_generate("<<SeatSelected>>", when="tail")
-
-    @property
-    def selected_seat(self) -> Optional[SeatInfo]:
-        if self._selected_idx >= 0 and self._selected_idx < len(self._visible_seats):
-            return self._visible_seats[self._selected_idx]
-        return None
-
-    @property
-    def available_seats_count(self) -> int:
-        return sum(1 for s in self._seats if s.is_available)
 
 
 # ---------------------------------------------------------------------------
@@ -771,7 +334,14 @@ class BookingApp:
                 page.goto(self._APPOINTMENT_URL, timeout=15000)
             except Exception:
                 log.warning("appointment page navigation failed", exc_info=True)
-            time.sleep(3)
+
+            # Wait for the SPA to render the user-info header before reading it.
+            # A fixed sleep is too fragile: the header loads asynchronously, and
+            # closing the browser before it appears yields an empty profile.
+            try:
+                page.wait_for_selector(".bh-headerBar-userInfo-detail", timeout=10000)
+            except Exception:
+                log.warning("user-info header did not appear in time", exc_info=True)
 
             # Get cookies from Playwright context
             pw_cookies = context.cookies()
@@ -830,7 +400,7 @@ class BookingApp:
                 if user_id:
                     self.queue.put(("result", f"用户信息已保存: {user_name} ({user_id})"))
                 else:
-                    self.queue.put(("result", f"用户信息已保存 (学号未提取到，但可手动填写 {PROFILE_FILE}，不影响使用)"))
+                    self.queue.put(("result", f"用户信息未提取到（学号/姓名为空），请重新登录；仍失败可手动填写 {PROFILE_FILE}"))
             except Exception as exc:
                 self.queue.put(("result", f"提取用户信息失败: {exc}"))
 
@@ -865,6 +435,8 @@ class BookingApp:
         self.threaded_api.load_cookie()
         self.threaded_api.load_profile()
         self._update_user_label()
+        if not self.threaded_api.get_user_id() or not self.threaded_api.get_user_name():
+            self.log("警告：未读取到用户信息（学号/姓名），预约将失败，请重新登录")
         self.threaded_api.async_check_violations()
         self._refresh_all()
 
@@ -889,6 +461,14 @@ class BookingApp:
         self.sub_floor_var.set("")
         self.date_var.set("")
         self.time_var.set("")
+        # Clearing the vars above schedules an auto-refresh via their traces.
+        # Cancel it: a logout must not pop open the browser login again.
+        if self._refresh_after_id is not None:
+            self.root.after_cancel(self._refresh_after_id)
+            self._refresh_after_id = None
+        if self._seat_reload_after_id is not None:
+            self.root.after_cancel(self._seat_reload_after_id)
+            self._seat_reload_after_id = None
         self.seats_area.set_seats([], self.config.show_only_available, empty_message="登录后显示座位")
         self.user_label.config(text="●  未登录", style="UserOffline.TLabel")
         self.seat_count_var.set("请先登录")
@@ -934,6 +514,7 @@ class BookingApp:
         self.user_label.pack(side=LEFT, padx=(0, 14))
         self.logout_button = ttk.Button(header_actions, text="退出登录", command=self._logout)
         self.logout_button.pack(side=LEFT, padx=3)
+        ttk.Button(header_actions, text="公告", command=self._show_announcements).pack(side=LEFT, padx=3)
         ttk.Button(header_actions, text="预约记录", command=self._show_records).pack(side=LEFT, padx=3)
         ttk.Button(header_actions, text="设置", command=self._show_settings).pack(side=LEFT, padx=3)
 
@@ -979,7 +560,7 @@ class BookingApp:
             self.date_var.set(dates[0])
         if self.config.time_slots:
             index = min(
-                max(0, self.config.auto_grab_time_slot_index),
+                max(0, self.config.default_time_slot_index),
                 len(self.config.time_slots) - 1,
             )
             self._manual_time_labels = [self.config.time_slots[index]["label"]]
@@ -1128,7 +709,7 @@ class BookingApp:
         if chosen:
             for index, slot in enumerate(self.config.time_slots):
                 if slot["label"] == chosen[0]:
-                    self.config.set_auto_grab_time_slot_index(index)
+                    self.config.set_default_time_slot_index(index)
                     break
         self._update_selection_summary()
         self._sync_book_button_state()
@@ -1706,12 +1287,8 @@ class BookingApp:
                 self.root.after(350, self._schedule_seat_reload)
             elif item_type == "booking_finished":
                 self._booking_finished()
-            elif item_type == "multi_next":
-                seat, sub_floor = data
-                self._process_next_multi(seat, sub_floor)
-            elif item_type == "single_slot_next":
-                seat, sub_floor = data
-                self._process_next_single_slot(seat, sub_floor)
+            elif item_type == "batch_next":
+                data.process_next()
         self.root.after(200, self._process_queue)
 
     def _handle_result(self, result: Any) -> None:
@@ -1988,73 +1565,18 @@ class BookingApp:
         date_str: str,
         slots: List[dict],
     ) -> None:
-        self._single_slot_pending = [(date_str, slot["begin"], slot["end"]) for slot in slots]
-        self._single_slot_success = 0
-        self._single_slot_fail = 0
-        self._single_slot_total = len(self._single_slot_pending)
+        tasks = [(date_str, slot["begin"], slot["end"]) for slot in slots]
         self.booking_in_progress = True
         self.btn_book.config(state=tk.DISABLED)
         self.btn_multi_day.config(state=tk.DISABLED)
-        self.status_bar.set_step(f"单日预约 0/{self._single_slot_total}...")
+        self.status_bar.set_step(f"单日预约 0/{len(tasks)}...")
         self.log("=" * 40)
         self.log(f"单日多时段预约: {sub_floor.get('FLOOR_NUM')} {seat.SEAT_NUM} {date_str}")
         self.log(f"时段: {', '.join(slot['label'] for slot in slots)}")
-        self._process_next_single_slot(seat, sub_floor)
-
-    def _process_next_single_slot(self, seat: SeatInfo, sub_floor: dict) -> None:
-        if not self._single_slot_pending:
-            self._booking_finished()
-            self.log(
-                f"单日多时段预约完成: 成功 {self._single_slot_success}, 失败 {self._single_slot_fail}"
-            )
-            self.status_bar.set_step(
-                f"批量完成 · 成功 {self._single_slot_success} / 失败 {self._single_slot_fail}"
-            )
-            self.queue.put(("refresh_seats", None))
-            return
-        date_str, begin, end = self._single_slot_pending.pop(0)
-        done = self._single_slot_total - len(self._single_slot_pending)
-        self.status_bar.set_step(f"单日预约 {done}/{self._single_slot_total} — {begin}-{end}")
-
-        def _flow() -> None:
-            try:
-                api = self.api
-                if done == 1:
-                    api.read_notice()
-                    banned, ban_msg = is_banned(api.get_user_id())
-                    if banned:
-                        self._single_slot_pending.clear()
-                        self._single_slot_fail += 1
-                        self.queue.put(("result", f"预约失败: {ban_msg}"))
-                        return
-                ok, msg = api.submit_booking(
-                    seat,
-                    sub_floor["PLACE_WID"],
-                    sub_floor["WID"],
-                    sub_floor.get("FLOOR_NUM", ""),
-                    date_str,
-                    begin,
-                    end,
-                )
-                if ok == "expired":
-                    self._single_slot_pending.clear()
-                    self._single_slot_fail += 1
-                    self.queue.put(("auth_expired", msg))
-                    return
-                if ok:
-                    self._single_slot_success += 1
-                    self.queue.put(("result", f"成功 {date_str} {begin}-{end} {msg}"))
-                    report_booking(api, sub_floor, seat, date_str, begin, end)
-                else:
-                    self._single_slot_fail += 1
-                    self.queue.put(("result", f"失败 {date_str} {begin}-{end} {msg or '未知错误'}"))
-            except Exception as exc:
-                self._single_slot_fail += 1
-                self.queue.put(("result", f"异常 {date_str} {begin}-{end} {exc}"))
-            finally:
-                self.queue.put(("single_slot_next", (seat, sub_floor)))
-
-        threading.Thread(target=_flow, daemon=True).start()
+        self._batch_booker = _BatchBooker(
+            self, seat, sub_floor, "单日", tasks, refresh_seats_on_done=True
+        )
+        self._batch_booker.process_next()
 
     def _run_multi_day_booking(self, sub_floor: dict) -> None:
         seat = self.seats_area.selected_seat
@@ -2064,65 +1586,19 @@ class BookingApp:
             return
         slots = self._multi_slots
         dates = list(self._multi_dates)
-        self._multi_pending: List[tuple] = []
-        for d in dates:
-            for slot in slots:
-                self._multi_pending.append((d, slot["begin"], slot["end"]))
-        self._multi_success = 0
-        self._multi_fail = 0
-        self._multi_total = len(self._multi_pending)
-
+        tasks = [(d, slot["begin"], slot["end"]) for d in dates for slot in slots]
         self.booking_in_progress = True
         self.btn_book.config(state=tk.DISABLED)
         self.btn_multi_day.config(state=tk.DISABLED)
-        self.status_bar.set_step(f"多天预约 0/{self._multi_total}...")
+        self.status_bar.set_step(f"多天预约 0/{len(tasks)}...")
         self.log("=" * 40)
         self.log(f"多天预约: {sub_floor.get('FLOOR_NUM')} {seat.SEAT_NUM}")
         slot_names = ", ".join(s["label"] for s in slots)
-        self.log(f"时段: {slot_names} | 日期: {', '.join(dates)} | 共 {self._multi_total} 次预约")
-        self._process_next_multi(seat, sub_floor)
-
-    def _process_next_multi(self, seat: SeatInfo, sub_floor: dict) -> None:
-        if not self._multi_pending:
-            self._booking_finished()
-            self.log(f"多天预约完成: 成功 {self._multi_success}, 失败 {self._multi_fail}")
-            self.status_bar.set_step(
-                f"批量完成 · 成功 {self._multi_success} / 失败 {self._multi_fail}"
-            )
-            return
-        date_str, begin, end = self._multi_pending.pop(0)
-        done = self._multi_total - len(self._multi_pending)
-        self.status_bar.set_step(f"多天预约 {done}/{self._multi_total} — {date_str} {begin}-{end}")
-
-        def _flow() -> None:
-            try:
-                api = self.api
-                api.read_notice()
-                banned, ban_msg = is_banned(api.get_user_id())
-                if banned:
-                    self._multi_fail += 1
-                    self.queue.put(("result", f"失败 {date_str} {begin}-{end} {ban_msg}"))
-                    return
-                ok, msg = api.submit_booking(seat, sub_floor["PLACE_WID"], sub_floor["WID"],
-                                             sub_floor.get("FLOOR_NUM", ""), date_str, begin, end)
-                if ok == "expired":
-                    self._multi_pending.clear()
-                    self._multi_fail += 1
-                    self.queue.put(("auth_expired", msg))
-                    return
-                if ok:
-                    self._multi_success += 1
-                    self.queue.put(("result", f"成功 {date_str} {begin}-{end} {msg}"))
-                    report_booking(api, sub_floor, seat, date_str, begin, end)
-                else:
-                    self._multi_fail += 1
-                    self.queue.put(("result", f"失败 {date_str} {begin}-{end} {msg or '未知错误'}"))
-            except Exception as exc:
-                self._multi_fail += 1
-                self.queue.put(("result", f"异常 {date_str} {begin}-{end} {exc}"))
-            finally:
-                self.queue.put(("multi_next", (seat, sub_floor)))
-        threading.Thread(target=_flow, daemon=True).start()
+        self.log(f"时段: {slot_names} | 日期: {', '.join(dates)} | 共 {len(tasks)} 次预约")
+        self._batch_booker = _BatchBooker(
+            self, seat, sub_floor, "多天", tasks, refresh_seats_on_done=False
+        )
+        self._batch_booker.process_next()
 
     def _run_booking_flow(self, seat: SeatInfo, sub_floor: dict,
                           date_str: str, begin: str, end: str) -> None:
@@ -2381,6 +1857,122 @@ class BookingApp:
         # Load initial data
         _load_records()
 
+    # -- announcements --
+
+    def _show_announcements(self) -> None:
+        if hasattr(self, "_announcements_dialog") and self._announcements_dialog.winfo_exists():
+            self._announcements_dialog.lift()
+            self._announcements_dialog.focus_force()
+            return
+        dlg = ttkb.Toplevel(title="公告")
+        self._announcements_dialog = dlg
+        dlg.transient(self.root)
+        dlg.minsize(560, 400)
+        w, h = 640, 500
+        x = self.root.winfo_x() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_y() + max(0, (self.root.winfo_height() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+
+        top = ttk.Frame(dlg, padding=(14, 12, 14, 10))
+        top.pack(fill=BOTH, expand=True)
+
+        ttk.Label(top, text="公告", style="Section.TLabel").pack(anchor=W)
+        status_var = tk.StringVar(value="正在加载公告…")
+        ttk.Label(top, textvariable=status_var, style="Meta.TLabel").pack(anchor=W, pady=(2, 8))
+
+        # 公告列表
+        list_frame = ttk.Frame(top)
+        list_frame.pack(fill=X)
+        tree = ttk.Treeview(list_frame, columns=("title", "date"), show="headings",
+                            height=7, selectmode="browse")
+        tree.heading("title", text="标题")
+        tree.heading("date", text="发布时间")
+        tree.column("title", width=380, minwidth=120)
+        tree.column("date", width=150, minwidth=90, anchor=W)
+        vsb = ttk.Scrollbar(list_frame, orient=VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side=LEFT, fill=BOTH, expand=True)
+        vsb.pack(side=RIGHT, fill=Y)
+
+        # 公告详情
+        detail_frame = ttk.Frame(top)
+        detail_frame.pack(fill=BOTH, expand=True, pady=(8, 0))
+        detail = tk.Text(detail_frame, wrap=tk.WORD, state=tk.DISABLED,
+                         font=("Microsoft YaHei UI", 10),
+                         bg=PALETTE["surface"], fg=PALETTE["text"],
+                         relief=tk.FLAT, borderwidth=0,
+                         highlightthickness=1, highlightbackground=PALETTE["border"],
+                         padx=12, pady=10)
+        detail_vsb = ttk.Scrollbar(detail_frame, orient=VERTICAL, command=detail.yview)
+        detail.configure(yscrollcommand=detail_vsb.set)
+        detail.pack(side=LEFT, fill=BOTH, expand=True)
+        detail_vsb.pack(side=RIGHT, fill=Y)
+        detail.tag_configure("ann_title", font=("Microsoft YaHei UI", 13, "bold"))
+        detail.tag_configure("ann_meta", foreground=PALETTE["muted"])
+
+        announcements_by_iid: Dict[str, dict] = {}
+
+        def _show_detail(ann: dict) -> None:
+            detail.configure(state=tk.NORMAL)
+            detail.delete("1.0", tk.END)
+            title = ann.get("title", "")
+            created = ann.get("created_at", "")
+            content = ann.get("content", "")
+            detail.insert(tk.END, title + "\n", "ann_title")
+            if created:
+                detail.insert(tk.END, created + "\n\n", "ann_meta")
+            else:
+                detail.insert(tk.END, "\n")
+            detail.insert(tk.END, content)
+            detail.configure(state=tk.DISABLED)
+
+        def _on_select(_e=None) -> None:
+            sel = tree.selection()
+            if not sel:
+                return
+            ann = announcements_by_iid.get(sel[0])
+            if ann:
+                _show_detail(ann)
+
+        tree.bind("<<TreeviewSelect>>", _on_select)
+
+        result_queue: queue.Queue = queue.Queue()
+
+        def _poll() -> None:
+            try:
+                ok, rows = result_queue.get_nowait()
+            except queue.Empty:
+                dlg.after(100, _poll)
+                return
+            if not ok:
+                status_var.set("公告加载失败，请检查网络后重试")
+                return
+            for item in tree.get_children():
+                tree.delete(item)
+            announcements_by_iid.clear()
+            if not rows:
+                status_var.set("暂无公告")
+                _show_detail({"title": "暂无公告", "created_at": "", "content": ""})
+                return
+            status_var.set(f"共 {len(rows)} 条公告")
+            for ann in rows:
+                iid = tree.insert("", tk.END, values=(ann.get("title", ""), ann.get("created_at", "")))
+                announcements_by_iid[iid] = ann
+            first = tree.get_children()[0]
+            tree.selection_set(first)
+            _show_detail(rows[0])
+
+        threading.Thread(target=lambda: result_queue.put(get_announcements()), daemon=True).start()
+        dlg.after(100, _poll)
+
+        def _close() -> None:
+            if hasattr(self, "_announcements_dialog"):
+                del self._announcements_dialog
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _close)
+        dlg.bind("<Escape>", lambda _e: _close())
+
     # -- settings --
 
     def _show_settings(self) -> None:
@@ -2407,7 +1999,7 @@ class BookingApp:
         days_var = tk.IntVar(value=self.config.date_range_days)
         days_frame = ttk.Frame(frm)
         days_frame.grid(row=2, column=1, sticky=EW, pady=7)
-        ttk.Spinbox(days_frame, from_=1, to=30, textvariable=days_var,
+        ttk.Spinbox(days_frame, from_=1, to=MAX_DATE_RANGE_DAYS, textvariable=days_var,
                     width=8).pack(side=LEFT)
         ttk.Label(days_frame, text="天", style="Meta.TLabel").pack(side=LEFT, padx=(6, 0))
 

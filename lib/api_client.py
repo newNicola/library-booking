@@ -87,47 +87,6 @@ def _resp_json(resp: requests.Response):
         raise InvalidResponseError(f"学校接口返回非 JSON 数据 ({content_type})") from exc
 
 
-def _decode_response_text(resp: requests.Response) -> str:
-    try:
-        return resp.content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return resp.text
-
-
-def _compact_response_text(text: str, limit: int = 220) -> str:
-    compact = " ".join((text or "").replace("\ufeff", "").split())
-    return compact[:limit]
-
-
-def _looks_like_login_response(resp: requests.Response, text: str) -> bool:
-    response_url = str(getattr(resp, "url", "")).lower()
-    body = (text or "").lstrip("\ufeff \t\r\n")
-    body_lower = body[:2000].lower()
-    login_markers = (
-        "authserver/login",
-        "cas.hebau.edu.cn",
-        "loginform",
-        "统一身份认证",
-        "用户登录",
-        "请登录",
-    )
-    return (
-        not body.strip()
-        or "authserver/login" in response_url
-        or any(marker in body_lower for marker in login_markers)
-    )
-
-
-def _stringify_message(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (int, float, bool)):
-        return str(value)
-    return json.dumps(value, ensure_ascii=False)
-
-
 class FloorInfo:
     PLACE_WID: str
     PLACE_NAME: str

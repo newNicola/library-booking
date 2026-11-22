@@ -40,3 +40,17 @@ MIN_CLIENT_VERSION = _env("MIN_CLIENT_VERSION", "6.0")
 # -- 旧版 /logs 简单页面查看密钥（可选）--
 LOG_VIEW_KEY = _env("LOG_VIEW_KEY", "")
 
+
+def validate_production_config() -> None:
+    """Fail fast when a required production secret is missing or too weak.
+
+    Called from ``server/wsgi.py`` (the Gunicorn entry point) so a
+    misconfigured deployment refuses to start instead of silently issuing
+    forgeable JWT tokens.
+    """
+    if len(JWT_SECRET) < 32:
+        raise RuntimeError(
+            "JWT_SECRET 未设置或过短（至少 32 字符）。生产环境必须配置强随机值，"
+            "否则后台登录 token 可被伪造，请检查 server/.env。"
+        )
+
