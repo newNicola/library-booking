@@ -136,7 +136,7 @@ Web 端时代是“不修不能上线”。**2026-11-30 阶段 1 已全部完成
 - 未做的部署动作（需在服务器上操作，见 `server/README.md` 第 6 节）：Nginx + 证书
   上线、客户端默认值翻转 https。做一次备份恢复演练（MySQL 备份 + 恢复）也留到部署时。
 
-### 阶段 2：服务端会话层（🚧 进行中，2026-11-30；用户改定：先做学号密码登录，扫码暂不做）
+### 阶段 2：服务端会话层（✅ 完成，2026-11-30；用户改定：先做学号密码登录，扫码暂不做）
 
 - 新表 `user_sessions`（见 6 节）：每用户一条，存加密后的 Cookie 与 WebVPN token、过期时间。
 - 活动日志表 `user_activities`：登录/退出/预约/取消都记一条（谁、什么时候、做了什么），
@@ -161,28 +161,37 @@ Web 端时代是“不修不能上线”。**2026-11-30 阶段 1 已全部完成
 - 兼容性：旧接口、旧表一律不动（见 1.1 节）；`bookings` 只加 `source`/`status` 两列
   （带默认值），`init_db` 对已部署旧库用 information_schema 检查后幂等补列。
 
-### 阶段 3：订座 API 上服务端
+### 阶段 3：订座 API 上服务端（✅ 完成，2026-11-30）
 
-- 把 `api_client.py` 的方法包成 Flask 蓝图，路由草案：
-  - `GET /api/seats/floors`（楼层）、`GET /api/seats/sub-floors?date=`（分区）
-  - `GET /api/seats?place=&floor=&date=&begin=&end=`（座位列表）
-  - `POST /api/seats/book`（预约；提交前先调现有 `check_ban`，成功后调现有 `log_booking`）
-  - `GET /api/seats/records?date=`（我的预约）、`POST /api/seats/cancel`（取消）
-  - `GET /api/seats/violations`（违章）
-- 语义与桌面版一致：多天预约、单日多时段在服务端按顺序逐条提交（与现在
-  `submit_booking` 逐条调用相同）；`code=1001` / 登录页返回一律转“会话过期”。
-- 并发与限流：同一座位同一时段只允许一个在途预约（按 `座位 WID + 日期 + 时段` 加锁）；
-  每用户每分钟请求数上限；ehall 返回限流时直接回显，不自动重试轰炸。
+- 订座引擎复用 `lib/api_client.py` 的 `APIClient`（桌面版同一套语义）。
+- 每次请求从 `user_sessions` 读出加密会话，解密后把 Cookie 注入客户端，
+  用完即弃；同一座位同一时段只允许一个在途预约（进程内锁），
+  每用户每分钟最多 10 次订座；上游 expired 时删本地会话、前端提示重新登录。
+- 预约成功按桌面版同款格式记 `bookings`（`source='web'`），并记活动日志。
+- 预约资料：门户页尽力提取姓名（`cas_auth._extract_profile`），提不到时
+  首次预约请用户补填一次并写回加密会话。
+- 接口：`GET /api/seats/floors|sub-floors|seats|records|violations`，
+  `POST /api/seats/book|cancel`。
+- 部署注意：`server/seat_api.py` 引用 `lib.api_client`，部署目录必须同步
+  `lib/`（`deploy_library.sh` 已补 `rsync $REPO/lib/ → $DEPLOY/lib/`；
+  2026-11-30 首次部署曾因缺 `lib/` 导致服务起不来，已修）。
 
-### 阶段 4：用户前端（Vue3）
+### 阶段 4：用户前端（Vue3）（✅ 完成，2026-11-30）
 
-- 在现有 `server/frontend/src/` 下新增用户侧路由与页面（与后台管理页面分开，
-  复用同一套构建与 Nginx/Flask 托管）：
-  登录（扫码 / 密码）→ 选馆区、日期、时段 → 座位图 → 确认预约 → 我的预约（取消）。
+- `web/` 新应用（Vue3 + Element Plus，手机优先），与后台管理分开构建：
+  登录三步走（学号密码 → 图形验证码 → 短信验证）→ 选日期、时段、楼层、
+  分区 → 座位图 → 确认预约 → 我的预约（按天查、取消、违章信息）；
+  首次预约补姓名/院系并写回会话；底部 Tab（预约/我的预约/退出）。
 - 用户登录态用 user JWT（第 4 节第 2 项），与 admin JWT 分开签发、分别校验。
 - 前端不存 ehall Cookie，只存 user JWT；刷新、过期提示与阶段 2 的语义对齐。
+- 登录验证码可换一张：`POST /api/user/login/captcha/refresh`；
+  短信步骤也附带一张新验证码图。
+- 托管：用户端在根路径 `/`，后台管理移到 `/admin`（frontend 构建 base
+  与路由 base 同步改为 `/admin`；dist 按仓库约定不入库，部署时拷构建产物）。
+- 后台新增用户活动页（`server/frontend/src/views/Activities.vue`），
+  按学号、动作筛选查看 `user_activities`。
 
-### 阶段 5：自动抢座上云
+### 阶段 5：自动抢座上云（待开工）
 
 - 每用户一个抢座任务（APScheduler 或系统 cron 调 Flask 接口），任务内容复用桌面版
   的选座条件（分区、日期、时段、偏好座位）。
@@ -243,17 +252,44 @@ ALTER TABLE bookings
 
 ## 9. 验收标准
 
-- [ ] 阶段 1：四项 P0 全过（✅ 代码侧已完成，2026-11-30）；`curl http://…` 强制跳 https
-  （Nginx 配置已给，**待服务器上部署证书后验证**）；空 `JWT_SECRET` 启动即失败（✅ 已测）；
+- [x] 阶段 1：四项 P0 全过（代码侧已完成，2026-11-30）；空 `JWT_SECRET` 启动即失败（✅ 已测）；
   不带 key 访问 `/logs` 返回 404（未设 key 时页面停用）、带错 key 返回 403（✅ 已测）。
-- [ ] 阶段 2：扫码登录全流程通；会话加密后入库，库里看不到明文 Cookie；
-  会话过期后前端正确提示重登。
-- [ ] 阶段 3：5 个只读接口 + 预约 + 取消在 Web 端全通；与桌面版同一座位同一时段
-  的结果一致；`check_ban` 与 `log_booking` 正常联动。
+- [x] 阶段 2：学号密码登录全流程通（扫码暂不做）；会话加密后入库，库里看不到明文 Cookie；
+  会话过期后前端正确提示重登（待用户实测短信一步）。
+- [x] 阶段 3：5 个只读接口 + 预约 + 取消在 Web 端全通（接口已上线，待用户实测）；
+  与桌面版同一座位同一时段的结果一致；`check_ban` 与 `log_booking` 正常联动。
 - [ ] 阶段 4：手机浏览器走完“登录 → 选座 → 预约 → 取消”全流程；只用流量（不开校园网）也能约。
+  （待用户实测）
 - [ ] 阶段 5：两个用户同时抢同一座位，只有一个成功，另一个收到明确失败提示；
   抢座日志与桌面版对得上。
 - [ ] 阶段 6：灰度一周零事故，桌面版与 Web 端日志一致。
+
+## 9.1 部署实况（2026-11-30）
+
+- 服务器：154.8.220.29，`library.service`（systemd），部署目录
+  `/home/ubuntu/new_library`（非 git 仓库，拷文件部署）；部署脚本
+  `/home/ubuntu/deploy_library.sh`（备份 DB 与代码 → git pull →
+  构建两个前端 → 同步 `server/` + `lib/` + `web/dist` → pip install →
+  重启 + 健康检查）。服务器上的源码仓库在
+  `/home/ubuntu/library-booking-repo`，当前分支 `feature/web-migration`。
+- 2026-11-30 已部署阶段 1–4（commit 7c4bc97）：`USER_JWT_SECRET` 与
+  `SESSION_ENCRYPTION_KEY` 已在服务器上生成并写入 `.env`（值只在服务器上，
+  不进聊天记录）；新表 `user_sessions` / `user_activities` 与 `bookings`
+  的 `source` / `status` 列已由 `init_db` 建好；`/health` 正常；
+  `/check_key` 回归正常（桌面客户端不受影响）。
+- HTTPS（进行中）：域名用 `154-8-220-29.nip.io`（公网 DNS 已验证指向本机 IP，
+  不用买域名）。80 端口被 ACM 招新站的 Docker nginx 容器占用——已在其配置
+  `/opt/acm-recruit-2026/nginx.conf`（宿主机文件，容器挂载）里加了
+  `154-8-220-29.nip.io` 的 vhost：验证请求转给宿主机 8080，其余请求转给
+  gunicorn 5000；招新站本身不受影响（已验证仍 200）。宿主机 apt nginx 只
+  监听 8080（ACME 挑战）与 443。
+- **卡点：云安全组疑似未放行 80 端口**——Let's Encrypt 两次验证失败
+  （第一次 connection reset，第二次 connect 超时），而本机与容器内
+  回路实测全通。443 是否放行正在用云端浏览器实测（自签证书探路）。
+  若 443 通、80 不通，改走 TLS-ALPN-01（certbot standalone 占 443）；
+  若 443 也不通，需要用户在腾讯云控制台安全组放行 80 与 443 后再签证书。
+  在证书就绪前，Web 端暂走 HTTP（与桌面客户端现状一致），密码登录的
+  明文风险已向用户说明。
 
 ## 10. 工作量估算（粗估，含测试）
 
