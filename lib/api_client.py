@@ -9,6 +9,7 @@ Cookie handling is automatic from cookies.json.
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -22,7 +23,16 @@ from .sub_floor_fallback import get_fallback_sub_floors
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_URL = "https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace"
+# 校园网直连时的 ehall 地址（默认）；BASE_URL 保留作兼容别名
+CAMPUS_BASE_URL = BASE_URL
+WEBVPN_ROOT = "https://webvpn3.hebau.edu.cn"
+# WebVPN 把目标站改写成 /https/<一串十六进制>/... 的形式（实测：登录页 64 位、
+# 座位应用 68 位；前缀 hex 解出 wrdvpnisthebest!，是目标地址的编码而非随机会话串）
+WEBVPN_TOKEN_RE = re.compile(r"/https/([0-9a-f]{32,})/")
+NETWORK_MODES = ("auto", "campus", "webvpn")
 COOKIES_FILE = str(DATA_DIR / "cookies.json")
+# WebVPN 模式的 Cookie 单独存一份，与校园网直连的互不干扰
+COOKIES_WEBVPN_FILE = str(DATA_DIR / "cookies-webvpn.json")
 PROFILE_FILE = str(DATA_DIR / "user_profile.json")
 _LEGACY_USER_DIR = (
     os.path.dirname(os.path.abspath(sys.executable))
@@ -42,13 +52,60 @@ class SessionExpiredError(ValueError):
 class InvalidResponseError(ValueError):
     """The upstream response was neither valid JSON nor an authentication redirect."""
 
-_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    "X-Requested-With": "XMLHttpRequest",
-    "Origin": BASE_URL.split("/qljfwapp")[0],
-    "Referer": f"{BASE_URL}/modules/myAppointment/index.do",
-}
+def _headers_for_base(base_url: str) -> dict:
+    """按当前 BASE_URL 生成请求头：直连与 WebVPN 代理的 Origin/Referer 不同。"""
+    if base_url.startswith(WEBVPN_ROOT):
+        origin = WEBVPN_ROOT
+        referer = f"{base_url}/index.do#/myAppointment"
+    else:
+        origin = "https://ehall.hebau.edu.cn"
+        referer = f"{base_url}/modules/myAppointment/index.do"
+    return {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": origin,
+        "Referer": referer,
+    }
+
+
+_HEADERS = _headers_for_base(CAMPUS_BASE_URL)
+
+
+def extract_webvpn_token(url: str) -> Optional[str]:
+    """从 WebVPN 改写后的地址里取代理 token；没有则返回 None。"""
+    if not url:
+        return None
+    match = WEBVPN_TOKEN_RE.search(url)
+    return match.group(1) if match else None
+
+
+def build_webvpn_base_url(token: str) -> str:
+    """由 token 拼出经 WebVPN 代理的座位应用 BASE_URL。"""
+    return f"{WEBVPN_ROOT}/https/{token}/qljfwapp/sys/lwAppointmentPublicPlace"
+
+
+def build_webvpn_appointment_url(token: str) -> str:
+    """经 WebVPN 代理的座位应用页地址（登录后先打开它建子系统会话）。"""
+    return build_webvpn_base_url(token) + "/index.do#/myAppointment"
+
+
+def normalize_network_mode(value: str) -> str:
+    """非法取值回落为 auto。"""
+    return value if value in NETWORK_MODES else "auto"
+
+
+def detect_network_mode(timeout: float = 5.0) -> str:
+    """探测直连 ehall 是否通：能连上返回 campus，否则返回 webvpn。
+
+    任何 HTTP 响应（哪怕是跳转/错误页）都算“通”；只有建连失败/超时才算不通。
+    """
+    try:
+        with requests.Session() as session:
+            session.get("https://ehall.hebau.edu.cn/login", timeout=timeout)
+        return "campus"
+    except requests.RequestException:
+        return "webvpn"
 
 def _load_json(path: str) -> dict:
     return read_sensitive_json(path)
@@ -159,12 +216,45 @@ class AppointmentRecord:
 class APIClient:
     """Synchronous API client."""
 
-    def __init__(self) -> None:
+    def __init__(self, network_mode: str = "campus", webvpn_token: str = "") -> None:
         self.session = requests.Session()
-        self.session.headers.update(_HEADERS)
+        self.network_mode = "campus"
+        self.webvpn_token = ""
+        self.base_url = CAMPUS_BASE_URL
+        self.session.headers.update(_headers_for_base(self.base_url))
         self.user_profile: Dict[str, str] = {}
         self._cookie_loaded = False
         self._session_lock = threading.RLock()
+        if network_mode == "webvpn" and webvpn_token:
+            self.set_webvpn_mode(webvpn_token)
+
+    @property
+    def is_webvpn(self) -> bool:
+        return self.network_mode == "webvpn"
+
+    @property
+    def cookie_domain(self) -> str:
+        return ".webvpn3.hebau.edu.cn" if self.is_webvpn else ".ehall.hebau.edu.cn"
+
+    @property
+    def cookie_file(self) -> str:
+        return COOKIES_WEBVPN_FILE if self.is_webvpn else COOKIES_FILE
+
+    def set_campus_mode(self) -> None:
+        """切回校园网直连模式（默认）。"""
+        self.network_mode = "campus"
+        self.webvpn_token = ""
+        self.base_url = CAMPUS_BASE_URL
+        self.session.headers.update(_headers_for_base(self.base_url))
+
+    def set_webvpn_mode(self, token: str) -> None:
+        """切到 WebVPN 代理模式；token 从登录后的门户地址里现取，见 tools/webvpn_probe_browser.py。"""
+        if not token:
+            raise ValueError("WebVPN token 为空，无法进入 WebVPN 模式")
+        self.network_mode = "webvpn"
+        self.webvpn_token = token
+        self.base_url = build_webvpn_base_url(token)
+        self.session.headers.update(_headers_for_base(self.base_url))
 
     def _request(self, method: str, url: str, **kwargs) -> requests.Response:
         """Serialize access to requests.Session, which is shared by GUI workers."""
@@ -175,7 +265,10 @@ class APIClient:
         self._cookie_loaded = False
 
     def load_cookie(self) -> bool:
-        source = COOKIES_FILE if os.path.exists(COOKIES_FILE) else _LEGACY_COOKIES_FILE
+        if self.is_webvpn:
+            source = COOKIES_WEBVPN_FILE
+        else:
+            source = COOKIES_FILE if os.path.exists(COOKIES_FILE) else _LEGACY_COOKIES_FILE
         if not os.path.exists(source):
             return False
         try:
@@ -183,18 +276,18 @@ class APIClient:
             # Playwright storage_state format: {"cookies": [{...}, ...]}
             if "cookies" in cookies_data:
                 for c in cookies_data["cookies"]:
-                    if c.get("domain") == "cas.hebau.edu.cn":
+                    if not self.is_webvpn and c.get("domain") == "cas.hebau.edu.cn":
                         continue  # CAS cookies aren't needed
                     self.session.cookies.set(
                         c["name"], c["value"],
-                        domain=".ehall.hebau.edu.cn",
+                        domain=self.cookie_domain,
                         path="/",
                     )
             else:
                 # Legacy format: {"name": "value", ...}
                 for name, value in cookies_data.items():
-                    self.session.cookies.set(name, value, domain=".ehall.hebau.edu.cn")
-            if source != COOKIES_FILE:
+                    self.session.cookies.set(name, value, domain=self.cookie_domain)
+            if not self.is_webvpn and source != COOKIES_FILE:
                 try:
                     write_sensitive_json(COOKIES_FILE, cookies_data)
                 except OSError:
@@ -226,7 +319,7 @@ class APIClient:
         self.session.cookies.clear()
         self.user_profile = {}
         self._cookie_loaded = False
-        for path in {COOKIES_FILE, PROFILE_FILE, _LEGACY_COOKIES_FILE, _LEGACY_PROFILE_FILE}:
+        for path in {COOKIES_FILE, COOKIES_WEBVPN_FILE, PROFILE_FILE, _LEGACY_COOKIES_FILE, _LEGACY_PROFILE_FILE}:
             try:
                 if os.path.exists(path):
                     os.remove(path)
@@ -262,7 +355,7 @@ class APIClient:
     # -- API methods --
 
     def get_floors(self) -> Tuple[ApiStatus, Union[List[FloorInfo], str]]:
-        url = f"{BASE_URL}/modules/myAppointment/getFloorData.do"
+        url = f"{self.base_url}/modules/myAppointment/getFloorData.do"
         try:
             resp = self._request("POST", url, timeout=15)
             resp.raise_for_status()
@@ -283,7 +376,7 @@ class APIClient:
 
     def get_sub_floors(self, place_wid: str, date_str: str) -> Tuple[ApiStatus, List[dict]]:
         """Load live partition data, falling back to the last known built-in map."""
-        url = f"{BASE_URL}/modules/myAppointment/getLimitFloorData.do"
+        url = f"{self.base_url}/modules/myAppointment/getLimitFloorData.do"
         payload = {
             "PLACE_WID": place_wid,
             "PLACE_WID1": place_wid,
@@ -315,7 +408,7 @@ class APIClient:
     def get_seats(self, place_wid: str, floor_num: str,
                    date_str: str, begin_time: str, end_time: str,
                    ) -> Tuple[ApiStatus, Union[List[SeatInfo], str]]:
-        url = f"{BASE_URL}/api/getApplySeatDetailNew.do"
+        url = f"{self.base_url}/api/getApplySeatDetailNew.do"
         payload = {
             "formData": json.dumps({
                 "BEGINNING_DATE": f"{date_str} {_normalize_hhmm(begin_time)}",
@@ -343,7 +436,7 @@ class APIClient:
             return False, str(exc)
 
     def get_violations(self) -> Tuple[ApiStatus, Optional[ViolationInfo]]:
-        url = f"{BASE_URL}/api/getViolated.do"
+        url = f"{self.base_url}/api/getViolated.do"
         try:
             resp = self._request("GET", url, timeout=15)
             resp.raise_for_status()
@@ -368,7 +461,7 @@ class APIClient:
         cancelled_filter: "" = all, "0" = not cancelled, "1" = cancelled
         Returns (ok, {"total": int, "rows": [AppointmentRecord, ...]})
         """
-        url = f"{BASE_URL}/modules/myAppointment/getMyAppointmentRecord.do"
+        url = f"{self.base_url}/modules/myAppointment/getMyAppointmentRecord.do"
         filters = [{
             "name": "APPLY_DATE",
             "caption": "预约日期",
@@ -412,7 +505,7 @@ class APIClient:
 
     def cancel_appointment(self, wid: str, ending_date: str) -> Tuple[ApiStatus, str]:
         """Cancel an appointment. Returns (ok, message)."""
-        url = f"{BASE_URL}/api/appointmentCancel.do"
+        url = f"{self.base_url}/api/appointmentCancel.do"
         payload = {
             "formData": json.dumps({
                 "WID": wid,
@@ -469,7 +562,7 @@ class APIClient:
         return False, summary
 
     def read_notice(self) -> bool:
-        url = f"{BASE_URL}/modules/myAppointment/T_PUBLIC_PLACE_READ_SAVE.do"
+        url = f"{self.base_url}/modules/myAppointment/T_PUBLIC_PLACE_READ_SAVE.do"
         try:
             resp = self._request("POST", url, data={}, timeout=15)
             resp.raise_for_status()
@@ -500,7 +593,7 @@ class APIClient:
             return False, "日期或时段格式无效"
         if end <= begin:
             return False, "结束时间必须晚于开始时间"
-        url = f"{BASE_URL}/api/appointmentSave.do"
+        url = f"{self.base_url}/api/appointmentSave.do"
         short_begin = dt.strftime("%m-%d") + " " + begin_time[:5]
         short_end = dt.strftime("%m-%d") + " " + end_time[:5]
         payload = {

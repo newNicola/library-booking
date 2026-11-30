@@ -1,0 +1,238 @@
+# 数图预约 Web 端迁移方案
+
+> 状态：草案（2026-11-30；阶段 0 已验证通过，见 5 节）。桌面版在整个迁移期间保持可用，不先下线。
+
+## 1. 目标
+
+- 用户不用下载安装 `.exe`，手机浏览器 / 电脑浏览器打开网页就能选座、预约、取消、查记录。
+- 不再要求“电脑连校园网才能约”：Web 端同样走 WebVPN（或服务端放校园网）。
+- 桌面版已有功能一个不少：手动选座、多天预约、单日多时段、自动抢座、预约记录、封禁检查。
+
+非目标：
+
+- 不做成公开服务。初期只给现在用的几个人（他本人 + 三四位朋友），不拉新。
+- 不动图书馆的规则，只换操作入口。
+
+## 2. 现状盘点（以代码为准）
+
+### 2.1 客户端（`main.py`、`lib/`）
+
+- 入口：`main.py` → 密钥对话框 → ttkbootstrap GUI。
+- 登录：`lib/gui.py` 用 Playwright 驱动系统 Edge 打开
+  `cas.hebau.edu.cn/authserver/login`，用户在浏览器里登录后取 ehall Cookie，
+  只保留域名含 `ehall` 的 Cookie，存 `cookies.json`。
+- 订座引擎：`lib/api_client.py`，`BASE_URL` 直连
+  `https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace`，
+  全部接口（楼层、分区、座位、预约、取消、记录、违章）都是 `requests` 调这个地址。
+  全仓库没有任何 WebVPN / 代理处理——这就是“必须连校园网”的根因。
+- 控制服务端通信：`lib/control_server.py`，默认 `CONTROL_SERVER` 是
+  `http://154.8.220.29:5000`（明文 HTTP），负责密钥校验、封禁查询、预约日志上报。
+
+### 2.2 服务端（`server/`，Flask + MySQL + Vue3，单端口同源部署）
+
+- 路由（`server/app.py`）：`POST /check_key`、`POST /check_ban`、
+  `POST /log_booking`、`GET /health`、`GET /logs`、`/api/*`（后台管理，JWT 鉴权）、
+  `/` 托管 Vue3 后台管理 SPA。
+- 表（`server/db.py`）：`admins`、`app_config`、`bookings`、`bans`。
+- **服务端现在不碰订座**，只做密钥、封禁、日志和管理。迁移的核心工作就是把
+  `api_client.py` 的能力搬上来，并给每个用户建会话。
+
+### 2.3 已验证的事实
+
+- WebVPN 不连校园网能约：2026-11-30 云端浏览器经 `webvpn3.hebau.edu.cn` 登录
+  统一身份认证，订到 12 月 1 日上下午，未要求短信验证码。
+- 代理地址格式：
+  `https://webvpn3.hebau.edu.cn/https/<一串十六进制 token>/qljfwapp/sys/…`，
+  门户里的入口是“数图自主学习预约”服务，不是 ehall 图标。
+- `tools/webvpn_probe_browser.py` 已验证：requests 经 WebVPN 调 5 个只读接口全通（2026-11-30，5/5 PASS）。
+
+## 3. 目标架构
+
+### 方案 A（推荐）：服务端订座
+
+```
+浏览器（手机/电脑）
+   │  HTTPS
+   ▼
+Nginx（TLS 终止）
+   │
+   ▼
+Flask 服务端 ── 每用户一个 ehall 会话（requests.Session，Cookie 加密存库）
+   │              ├─ 直连 ehall（服务端在校园网时）
+   │              └─ 经 WebVPN 代理（服务端在云服务器时，复用 webvpn_probe 的做法）
+   ▼
+ehall 座位预约接口
+```
+
+- 用户侧新增 Vue3 页面（登录、选座、我的预约、取消），与现有后台 SPA 同源托管，
+  复用同一套构建与部署。
+- 订座引擎复用 `lib/api_client.py` 的逻辑（接口、参数、错误语义都已验证过），
+  改成服务端版本：`BASE_URL` 可配置（直连 / WebVPN 代理两种），Cookie 来源改成
+  服务端会话存储，`_resp_json` 的 `expired` 信号复用为“会话过期，请重新登录”。
+
+### 方案 B（轻量备选）：本地引擎 + Web UI
+
+- 订座引擎继续跑在用户自己电脑上（一个常驻小服务，只监听 localhost），
+  浏览器页面连本地服务操作。会话不出本机，不存在“别人保管我的会话”的信任问题。
+- 代价：本机必须开着服务才能用 web 页，手机单独用不了。适合只想“不用 .exe 界面”
+  但不接受服务端保管会话的情况。
+
+### 方案 C（最小先行）：只读看板
+
+- 服务端已经收了全部预约日志（`bookings` 表），先给用户开一个只读看板：
+  查自己的预约记录、看抢座日志。不碰订座，几乎零成本，可立即做。
+
+**建议顺序：C 先行 → A 为主 → B 只在有人明确不接受 A 时再考虑。**
+
+## 4. 前置条件（P0：保管别人会话之前必须修完）
+
+以下四项是 2026-10-31 代码 review 就提过的，桌面版时代是“待定”，
+Web 端时代是“不修不能上线”。
+
+| # | 问题（代码位置） | 改法 |
+|---|---|---|
+| 1 | 客户端默认走明文 HTTP（`lib/control_server.py:20`，`http://154.8.220.29:5000`） | 服务端上 TLS（Nginx 反代 + 证书）；客户端 `CONTROL_SERVER` 改 `https`，拒绝 http；密钥、日志一律走加密通道 |
+| 2 | JWT 空密钥（`server/config.py`：`JWT_SECRET` 默认 `""`） | 启动时强制校验：`JWT_SECRET` 为空或过短直接拒绝启动；用强随机串；与管理员 token 分开——用户侧再签一种 user JWT，不要复用 admin 的 |
+| 3 | `/logs` 公开（`server/app.py:158`：`LOG_VIEW_KEY` 为空时不设防，直接输出最近 200 条预约，含姓名、学号、座位） | `LOG_VIEW_KEY` 未设置时默认关闭该路由；或者改走 JWT 鉴权；日志展示对学号脱敏 |
+| 4 | `LICENSE_KEY`、`ADMIN_PASSWORD` 同样走环境变量空默认值 | 同 2：启动校验，缺失则拒绝启动；管理员密码强度要求 |
+
+## 5. 分阶段计划
+
+### 阶段 0：WebVPN 原型验证（✅ 已通过，2026-11-30）
+
+- `tools/webvpn_probe.py`（requests 直接登录）在 `--probe-portal` 通过；
+  完整登录因 CAS 短信验证而停下——这是预期内的退出点。
+- `tools/webvpn_probe_browser.py`（浏览器手动登录 + requests 测接口）5 个只读接口全 PASS：
+  楼层、分区、座位、我的预约、违章。
+- 结论 A 成立：**服务端可放云服务器，全程走 WebVPN**。关键点：登录必须走浏览器
+  （拿信任会话），登录后要先打开座位应用页建立子系统会话再取 Cookie，
+  否则 `/modules/` 接口 403。
+- token 为目标地址编码（前缀 hex 解出 `wrdvpnisthebest!`），同一站两次登录相同，
+  长度随目标变（登录页 64 位、座位应用 68 位），代码里不写死、每次现取。
+- 桌面版 WebVPN 模式已实现（分支 `feature/webvpn-mode`，2026-11-30）：`lib/api_client.py`
+  的代理 BASE_URL / Cookie 域名 / 请求头按模式切换，`lib/gui.py` 登录流程与设置里加了
+  网络模式选择；`tools/webvpn_probe_browser.py` 仍可作只读验证。
+
+### 阶段 1：安全加固（约半天）
+
+- 做完第 4 节的四项；补 `.env.example` 说明；做一次备份恢复演练（MySQL 备份 + 恢复）。
+
+### 阶段 2：服务端会话层
+
+- 新表 `user_sessions`（见 6 节）：每用户一条，存加密后的 Cookie 与 WebVPN token、过期时间。
+- 登录流程（按优先级）：
+  1. **扫码登录（首选）**：统一身份认证页支持扫码登录，服务端出二维码，用户用学校 App 扫，
+     服务端轮询等会话建立。密码不经过服务端。
+  2. **密码登录（备选）**：服务端代理 CAS 登录页，用户在服务端转发的表单输密码；
+     密码只过内存、不落盘、不记日志，登录成功立即丢弃。
+- 会话刷新与过期：复用 `api_client` 的 `expired` 信号；过期后前端提示重新登录，
+  不自动拿旧密码重试（服务端本来也不存密码）。
+- 会话加密：Fernet（`cryptography` 库）或 AES-GCM，密钥走环境变量
+  `SESSION_ENCRYPTION_KEY`，与 `JWT_SECRET` 分开；轮换时支持双密钥过渡。
+
+### 阶段 3：订座 API 上服务端
+
+- 把 `api_client.py` 的方法包成 Flask 蓝图，路由草案：
+  - `GET /api/seats/floors`（楼层）、`GET /api/seats/sub-floors?date=`（分区）
+  - `GET /api/seats?place=&floor=&date=&begin=&end=`（座位列表）
+  - `POST /api/seats/book`（预约；提交前先调现有 `check_ban`，成功后调现有 `log_booking`）
+  - `GET /api/seats/records?date=`（我的预约）、`POST /api/seats/cancel`（取消）
+  - `GET /api/seats/violations`（违章）
+- 语义与桌面版一致：多天预约、单日多时段在服务端按顺序逐条提交（与现在
+  `submit_booking` 逐条调用相同）；`code=1001` / 登录页返回一律转“会话过期”。
+- 并发与限流：同一座位同一时段只允许一个在途预约（按 `座位 WID + 日期 + 时段` 加锁）；
+  每用户每分钟请求数上限；ehall 返回限流时直接回显，不自动重试轰炸。
+
+### 阶段 4：用户前端（Vue3）
+
+- 在现有 `server/frontend/src/` 下新增用户侧路由与页面（与后台管理页面分开，
+  复用同一套构建与 Nginx/Flask 托管）：
+  登录（扫码 / 密码）→ 选馆区、日期、时段 → 座位图 → 确认预约 → 我的预约（取消）。
+- 用户登录态用 user JWT（第 4 节第 2 项），与 admin JWT 分开签发、分别校验。
+- 前端不存 ehall Cookie，只存 user JWT；刷新、过期提示与阶段 2 的语义对齐。
+
+### 阶段 5：自动抢座上云
+
+- 每用户一个抢座任务（APScheduler 或系统 cron 调 Flask 接口），任务内容复用桌面版
+  的选座条件（分区、日期、时段、偏好座位）。
+- 公平性：同一座位同一时段的抢座请求在服务端串行化，先到先得；抢中后立即记日志，
+  抢不中不写脏数据。
+- 桌面版保留并行运行，功能对齐；`MIN_CLIENT_VERSION` 机制已存在，可用来推用户升级。
+
+### 阶段 6：灰度与收尾
+
+- 先给现在用的三四个人开白名单内测，桌面版并行，双写日志对照一周。
+- 稳定后桌面版进入维护模式（只修 bug，不加功能）；Web 端成为主入口。
+- 写一份用户侧说明：Web 端登录、会话过期怎么办、抢座规则。
+
+## 6. 数据模型变化
+
+新表（放 `server/migrations/002_web_sessions.sql`，与 `001_booking_temporal_types.sql` 同风格）：
+
+```sql
+CREATE TABLE IF NOT EXISTS user_sessions (
+    user_id        VARCHAR(64)  NOT NULL PRIMARY KEY,
+    enc_cookies    TEXT         NOT NULL,   -- Fernet/AES-GCM 加密后的 ehall Cookie（JSON）
+    webvpn_token   VARCHAR(128) NULL,       -- WebVPN 代理 token（可为空，直连时不用）
+    network_mode   VARCHAR(16)  NOT NULL DEFAULT 'campus',  -- campus | webvpn
+    expires_at     DATETIME     NULL,
+    updated_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                  ON UPDATE CURRENT_TIMESTAMP
+);
+
+ALTER TABLE bookings
+    ADD COLUMN source VARCHAR(16) NOT NULL DEFAULT 'desktop',  -- desktop | web
+    ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'ok';
+```
+
+- 不新建 `users` 表：初期用学号（`user_id`）+ 现有 `LICENSE_KEY` 识别用户；
+  以后要做密码登录 / 多角色再加。
+- `bookings` 表加 `source` 是为了灰度期对照桌面版与 Web 端的记录。
+
+## 7. 安全与合规注意事项
+
+- 会话是最高敏数据：加密存、密钥与代码分离、备份文件同样加密；日志里绝不出现
+  Cookie、token、密码；`/logs` 脱敏后再开放。
+- 每个用户只能看到、操作自己的会话与预约：所有 `/api/seats/*` 按 user JWT 的
+  `user_id` 过滤，禁止跨用户访问（现在 `bookings` 的查询是按学号筛的，沿用这个习惯）。
+- 图书馆规则：自动抢座不要在同一时段高频重试；服务端限流（阶段 3）就是干这个的。
+  如果图书馆明文禁止自动化预约，Web 端上线前先停掉抢座上云，只保留手动预约。
+- 责任边界：Web 端保管别人的 ehall 会话，出了问题（误取消、会话泄露）是你担。
+  初期只给熟人用，不要公开链接。
+
+## 8. 风险与回退
+
+| 风险 | 应对 |
+|---|---|
+| WebVPN 改版 / token 规则变了 | `webvpn_probe.py` 是探针，先跑它；桌面版 WebVPN 模式与服务端共用同一份代理逻辑，改一处两边生效 |
+| CAS 登录流程改版（字段名、加验证码） | 登录模块独立成 `server/webvpn_auth.py`，改版只改这里；同时桌面版 Playwright 登录不受影响，可回退 |
+| 会话频繁过期 | 前端明确提示重新登录；扫码登录让重登成本尽量低 |
+| 服务端宕机 / 云服务器到期 | 桌面版一直可用，是天然回退；数据库每天备份 |
+| 抢座冲突（多人抢同一座位） | 服务端串行化 + 先到先得；抢座结果以 ehall 返回为准，不做本地“假成功” |
+
+## 9. 验收标准
+
+- [ ] 阶段 1：四项 P0 全过；`curl http://…` 强制跳 https；空 `JWT_SECRET` 启动即失败；
+  不带 key 访问 `/logs` 返回 403。
+- [ ] 阶段 2：扫码登录全流程通；会话加密后入库，库里看不到明文 Cookie；
+  会话过期后前端正确提示重登。
+- [ ] 阶段 3：5 个只读接口 + 预约 + 取消在 Web 端全通；与桌面版同一座位同一时段
+  的结果一致；`check_ban` 与 `log_booking` 正常联动。
+- [ ] 阶段 4：手机浏览器走完“登录 → 选座 → 预约 → 取消”全流程；只用流量（不开校园网）也能约。
+- [ ] 阶段 5：两个用户同时抢同一座位，只有一个成功，另一个收到明确失败提示；
+  抢座日志与桌面版对得上。
+- [ ] 阶段 6：灰度一周零事故，桌面版与 Web 端日志一致。
+
+## 10. 工作量估算（粗估，含测试）
+
+| 阶段 | 工作量 |
+|---|---|
+| 0 WebVPN 验证 | 已在做，等结果 |
+| 1 安全加固 | 约半天 |
+| 2 会话层 | 1–2 天（扫码登录是主要变量） |
+| 3 订座 API 上服务端 | 1–2 天（复用 `api_client`，主要是搬运 + 加锁限流） |
+| 4 用户前端 | 2–3 天（座位图是主要工作量，可先复用桌面版的分区/座位数据结构） |
+| 5 抢座上云 | 1–2 天 |
+| 6 灰度 | 1 周观察期（不占整天） |
+
+总计约 1–2 周的业余开发量，分阶段交付，每阶段都能独立验收，不用一次全做完。

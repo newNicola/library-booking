@@ -1,4 +1,5 @@
 import pytest
+import requests
 
 from lib.api_client import (
     APIClient,
@@ -6,6 +7,10 @@ from lib.api_client import (
     SessionExpiredError,
     _normalize_hhmm,
     _resp_json,
+    build_webvpn_appointment_url,
+    build_webvpn_base_url,
+    detect_network_mode,
+    extract_webvpn_token,
 )
 from lib.sub_floor_fallback import get_fallback_sub_floors
 
@@ -88,5 +93,97 @@ def test_batch_cancel_reports_partial_failure(monkeypatch):
 
     assert ok is False
     assert "成功取消 1 条，失败 1 条" in message
+
+
+# -- WebVPN 模式 --
+
+def test_webvpn_token_extraction():
+    portal = (
+        "https://webvpn3.hebau.edu.cn/https/77726476706e69737468656265737421f5ff40902b7e60557c099ce29d51367b21a6"
+        "/defaulta/index.html#/"
+    )
+    assert extract_webvpn_token(portal) == (
+        "77726476706e69737468656265737421f5ff40902b7e60557c099ce29d51367b21a6"
+    )
+    login = (
+        "https://webvpn3.hebau.edu.cn/https/77726476706e69737468656265737421f3f652d22f356a516b468ca88d1b203b"
+        "/authserver/login?service=..."
+    )
+    assert len(extract_webvpn_token(login)) == 64
+    assert extract_webvpn_token("https://webvpn3.hebau.edu.cn/") is None
+    assert extract_webvpn_token("") is None
+
+
+def test_webvpn_base_url_building():
+    token = "a" * 68
+    base = build_webvpn_base_url(token)
+    assert base == f"https://webvpn3.hebau.edu.cn/https/{token}/qljfwapp/sys/lwAppointmentPublicPlace"
+    assert build_webvpn_appointment_url(token) == base + "/index.do#/myAppointment"
+
+
+def test_campus_mode_is_default():
+    client = APIClient()
+    assert client.network_mode == "campus"
+    assert client.base_url == "https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace"
+    assert client.session.headers["Origin"] == "https://ehall.hebau.edu.cn"
+    assert client.session.headers["Referer"].endswith("/modules/myAppointment/index.do")
+
+
+def test_webvpn_mode_switches_base_and_headers():
+    client = APIClient()
+    client.set_webvpn_mode("b" * 68)
+    assert client.is_webvpn
+    assert client.base_url.startswith("https://webvpn3.hebau.edu.cn/https/")
+    assert client.session.headers["Origin"] == "https://webvpn3.hebau.edu.cn"
+    assert client.session.headers["Referer"].endswith("/index.do#/myAppointment")
+    client.set_campus_mode()
+    assert not client.is_webvpn
+    assert client.base_url == "https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace"
+
+
+def test_webvpn_mode_requires_token():
+    with pytest.raises(ValueError):
+        APIClient().set_webvpn_mode("")
+
+
+def test_webvpn_mode_uses_proxied_url(monkeypatch):
+    client = APIClient()
+    client.set_webvpn_mode("c" * 68)
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured["url"] = url
+        return FakeResponse(b'{"code":"0","datas":{"getFloorData":{"rows":[]}}}')
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    client.get_floors()
+    assert captured["url"].startswith("https://webvpn3.hebau.edu.cn/https/" + "c" * 68)
+
+
+def test_detect_network_mode(monkeypatch):
+    class ReachableSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            return FakeResponse(b"ok")
+
+    class BrokenSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(requests, "Session", ReachableSession)
+    assert detect_network_mode() == "campus"
+    monkeypatch.setattr(requests, "Session", BrokenSession)
+    assert detect_network_mode() == "webvpn"
 
 
