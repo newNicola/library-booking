@@ -896,9 +896,21 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
         # CAS 没给 ticket、还是 ehall 不认 ticket。
         _cookies = sorted({(c.name, c.domain) for c in attempt.session.cookies})
         log.warning("mfa cookies before login: %s", _cookies)
+        # 2026-11-30 16:04 实测：有 CASTGC，但 CAS 仍把 /login?service=...
+        # 302 回登录页、不给 ticket，随后 ehall 跳 webvpn3 得 403。
+        # 浏览器导航会带浏览器 UA 与 Referer（reAuth 页），requests
+        # 默认没有；先按浏览器方式发这一次 GET，看是否改观。
         resp = attempt.session.get(
             f"{attempt.cas_base}/login",
-            params={"service": params.get("service", "")}, timeout=20)
+            params={"service": params.get("service", "")}, timeout=20,
+            headers={
+                "User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                               "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                               "Version/18.0 Mobile/15E148 Safari/604.1"),
+                "Referer": f"{attempt.cas_base}/reAuthCheck/reAuthLoginView.do",
+                "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+                           "*/*;q=0.8"),
+            })
         # TEMP-DIAG 2026-11-30：记下验证通过后回登录页的落点
         for h in resp.history:
             log.warning("mfa login hop -> HTTP %s %s", h.status_code, _diag_url(h.url))
