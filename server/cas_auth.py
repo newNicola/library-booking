@@ -891,10 +891,17 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
     # 验证通过：浏览器此时会回到 /authserver/login?service=...，CAS 带 ticket
     # 跳回 ehall；requests 跟随跳转，终点应为 ehall。
     try:
+        # TEMP-DIAG 2026-11-30：验证已通过（reAuth_success），但回登录页被带到
+        # webvpn3 得 403。记下跳转链每一步与会话 Cookie 名（不记值），看是
+        # CAS 没给 ticket、还是 ehall 不认 ticket。
+        _cookies = sorted({(c.name, c.domain) for c in attempt.session.cookies})
+        log.warning("mfa cookies before login: %s", _cookies)
         resp = attempt.session.get(
             f"{attempt.cas_base}/login",
             params={"service": params.get("service", "")}, timeout=20)
         # TEMP-DIAG 2026-11-30：记下验证通过后回登录页的落点
+        for h in resp.history:
+            log.warning("mfa login hop -> HTTP %s %s", h.status_code, _diag_url(h.url))
         log.warning("mfa back to login -> HTTP %s final=%s",
                     resp.status_code, _diag_url(resp.url))
         resp.raise_for_status()
