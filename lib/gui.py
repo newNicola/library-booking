@@ -43,6 +43,16 @@ MB = Messagebox
 log = logging.getLogger(__name__)
 
 
+def _dialog_confirmed(result: Optional[str]) -> bool:
+    """判断 okcancel 对话框是否点了确定。
+
+    ttkbootstrap 的 okcancel 返回被点按钮的文字（中文环境下是“确定”/“取消”，
+    英文环境下是 "OK"/"Cancel"），两个都是真值字符串，所以不能用
+    `if not MB.okcancel(...)` 判断——那样点取消也会继续执行。
+    """
+    return result in ("OK", "确定")
+
+
 # ---------------------------------------------------------------------------
 # Main Application
 # ---------------------------------------------------------------------------
@@ -1175,9 +1185,9 @@ class BookingApp:
             combinations = len(selected) * len(chosen_slots)
             if not combinations:
                 return
-            if combinations > 10 and not MB.okcancel(
+            if combinations > 10 and not _dialog_confirmed(MB.okcancel(
                 f"即将连续提交 {combinations} 次预约，是否继续？", "确认批量预约", parent=dlg
-            ):
+            )):
                 return
             self._multi_dates = selected
             self._multi_slots = chosen_slots
@@ -1922,7 +1932,7 @@ class BookingApp:
                 msg = "确定要取消这条预约吗？"
             else:
                 msg = f"确定要取消选中的 {len(records)} 条预约吗？"
-            if not MB.okcancel(msg, "确认取消"):
+            if not _dialog_confirmed(MB.okcancel(msg, "确认取消")):
                 return
             self.threaded_api.async_cancel_appointments(records)
             self._records_refresh = _load_records
