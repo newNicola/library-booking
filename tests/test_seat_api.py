@@ -206,3 +206,55 @@ def test_cancel_booking_marks_local_row(monkeypatch, session_row, fake_client):
     result = seat_api.cancel_booking(USER_ID, "w1", "2026-12-04 09:59", "2026-12-04", "C-4-08")
     assert result["status"] == "ok"
     assert marked["args"] == (USER_ID, "2026-12-04", "C-4-08")
+
+
+# ---------------------------------------------------------------------------
+# 直连模式会话：Cookie 落在 ehall 域名下，客户端走 campus 模式
+# ---------------------------------------------------------------------------
+
+def _session_data_direct(profile=None):
+    return {
+        "cookies": [{"name": "JSESSIONID", "value": "x",
+                     "domain": "ehall.hebau.edu.cn", "path": "/"}],
+        "webvpn_token": "",
+        "network_mode": "direct",
+        "base_url": "https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace",
+        "profile": profile if profile is not None else {"USER_NAME": "测试", "DEPT_NAME": "信息学院"},
+        "expires_at": "2099-01-01 00:00:00",
+    }
+
+
+@pytest.fixture
+def direct_session_row(monkeypatch, crypto_key):
+    enc = session_crypto.encrypt_session(json.dumps(_session_data_direct()))
+    row = {"user_id": USER_ID, "enc_cookies": enc, "webvpn_token": "",
+           "network_mode": "direct", "expires_at": "2099-01-01 00:00:00"}
+    monkeypatch.setattr(db_module, "get_user_session", lambda uid: row)
+    return row
+
+
+def test_load_user_client_direct_uses_campus_mode(direct_session_row, fake_client):
+    client, data = seat_api.load_user_client(USER_ID)
+    assert client.network_mode == "campus"
+    assert client._cookie_loaded is True
+    assert client.user_profile["USER_NAME"] == "测试"
+    assert client.session.cookies.items[0][2] == "ehall.hebau.edu.cn"
+    assert data["network_mode"] == "direct"
+
+
+def test_load_user_client_legacy_session_defaults_to_webvpn(monkeypatch, crypto_key, fake_client):
+    data = _session_data()
+    del data["network_mode"]
+    enc = session_crypto.encrypt_session(json.dumps(data))
+    row = {"user_id": USER_ID, "enc_cookies": enc, "webvpn_token": TOKEN,
+           "network_mode": "webvpn", "expires_at": "2099-01-01 00:00:00"}
+    monkeypatch.setattr(db_module, "get_user_session", lambda uid: row)
+    client, _ = seat_api.load_user_client(USER_ID)
+    assert client.network_mode == "webvpn"
+    assert client.webvpn_token == TOKEN
+
+
+def test_get_floors_direct_session(direct_session_row, fake_client):
+    result = seat_api.get_floors(USER_ID)
+    assert result["status"] == "ok"
+    assert result["rows"][0] == {"PLACE_WID": "p1", "FLOOR_NUM": "三层", "WID": "w1"}

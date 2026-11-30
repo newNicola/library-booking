@@ -443,3 +443,18 @@ def test_seats_violations(client, monkeypatch):
 
 
 
+
+
+def test_user_login_upstream_errors_do_not_count_toward_lockout(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "start_login",
+        lambda uid, pw: {"status": "error",
+                         "message": "学校网关拒绝了服务器的访问（403），请稍后重试",
+                         "upstream_error": True},
+    )
+    # 上游网关故障连试 6 次也不应锁定（真实凭证失败 5 次才会 429）
+    for _ in range(6):
+        response = client.post("/api/user/login",
+                               json={"user_id": "upstream-error-user", "password": "pw"})
+        assert response.status_code == 400
+        assert "学校网关拒绝了服务器的访问" in response.get_json()["msg"]

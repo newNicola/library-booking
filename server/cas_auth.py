@@ -1,7 +1,16 @@
-"""服务端学号密码登录：经 WebVPN 走统一身份认证（CAS）拿 ehall 会话。
+"""服务端学号密码登录：走统一身份认证（CAS）拿 ehall 会话。
 
-流程（2026-11-30 对线上登录页实测，见 docs/web-migration-plan.md 阶段 2）：
-1. GET https://webvpn3.hebau.edu.cn/ -> 跳到 /https/<token>/authserver/login
+两种网络模式（server/config.py 的 SERVER_NETWORK_MODE 切换，默认 direct）：
+- direct（默认）：像校内一样直连 CAS（https://cas.hebau.edu.cn）登录，
+  再直连 ehall（https://ehall.hebau.edu.cn）建立座位会话。2026-11-30
+  实测：服务器 IP 被学校 WebVPN 网关 403 拦截，直连 CAS 返回 200。
+- webvpn：经 WebVPN（https://webvpn3.hebau.edu.cn）代理访问 CAS 与 ehall，
+  Cookie 落在 webvpn3 域名下；服务器 IP 被拦时不可用，作回退保留。
+
+流程（2026-11-30 对线上登录页实测，见 docs/web-migration-plan.md 阶段 2；
+直连模式的登录页表单与 WebVPN 代理页完全一致，同日实测核对过）：
+1. GET 登录页（direct：CAS 直连地址 + service 参数；webvpn：
+   https://webvpn3.hebau.edu.cn/ -> 跳到 /https/<token>/authserver/login）
 2. 登录页有 4 个表单；密码登录用 cllt=userNameLogin 的表单：
    username + passwordText + captcha + 隐藏字段（execution/lt/_eventId/...）
 3. 密码不直接提交：页面 JS 把 passwordText 用 AES 加密后放进隐藏字段 password
@@ -15,8 +24,14 @@
    POST {cas}/dynamicCode/getDynamicCode.htl，mobile = encryptPassword(学号,
    DEFAULT_SALT="rjBFAaHsNkKAhpoi")，captcha = 图形验证码；提交时 dynamicCode
    字段带上收到的短信码。
-6. 成功后地址里出现代理 token；再打开座位应用页建立子系统会话，收 webvpn3
-   域名 Cookie，即为 ehall 会话。
+6. 成功后建立座位会话：direct 模式直接打开 ehall 座位应用页，收
+   ehall.hebau.edu.cn 域名 Cookie；webvpn 模式先打开门户页取座位应用的
+   代理 token，再打开代理后的座位应用页，收 webvpn3 域名 Cookie。
+
+上游错误与凭证错误是两回事：网络异常、上游 403、页面改版、建会话失败
+都属于上游错误（UpstreamError），函数返回 {"status": "error",
+"upstream_error": True, ...}，调用方不把这类失败计入登录限流；
+只有 CAS 明确说账号密码/验证码不对时，才是真实的凭证失败。
 
 密码只在内存里走：登录尝试对象持有 requests.Session 与表单状态，密码在
 加密提交后立即从内存清除；任何日志、异常信息里都不出现密码与 Cookie。
@@ -39,6 +54,55 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 log = logging.getLogger(__name__)
 
 WEBVPN_ROOT = "https://webvpn3.hebau.edu.cn"
+# 直连模式：CAS 与 ehall 的直连地址（与桌面版校园网模式同源）。
+CAS_ROOT = "https://cas.hebau.edu.cn"
+# 直连登录页 service 参数与桌面版 lib/gui.py 的 _LOGIN_URL 一致（校内已验证）。
+DIRECT_LOGIN_URL = (
+    "https://cas.hebau.edu.cn/authserver/login"
+    "?service=https%3A%2F%2Fehall.hebau.edu.cn%2Flogin"
+    "%3FportalService%3Dhttps%253A%252F%252Fehall.hebau.edu.cn%252Findex.html%2523%252F"
+)
+EHALL_ROOT = "https://ehall.hebau.edu.cn"
+EHALL_APP_PATH = "/qljfwapp/sys/lwAppointmentPublicPlace"
+EHALL_APP_URL = f"{EHALL_ROOT}{EHALL_APP_PATH}/index.do"
+EHALL_APP_BASE = f"{EHALL_ROOT}{EHALL_APP_PATH}"
+NETWORK_MODES = ("direct", "webvpn")
+
+
+def resolve_mode(explicit: Optional[str] = None) -> str:
+    """确定本次登录用的网络模式：显式传入优先，否则读服务端配置，默认 direct。"""
+    if explicit in NETWORK_MODES:
+        return explicit
+    try:
+        from . import config as _config
+
+        mode = str(getattr(_config, "SERVER_NETWORK_MODE", "direct") or "direct").strip().lower()
+    except Exception:
+        mode = "direct"
+    return mode if mode in NETWORK_MODES else "direct"
+
+
+class UpstreamError(Exception):
+    """上游（CAS/WebVPN/ehall）网络或页面异常，非凭证错误。
+
+    调用方收到这类错误时应向用户说明上游原因，且不计入登录限流。
+    """
+
+
+def _friendly_message(exc: Exception, what: str = "连接学校统一身份认证") -> str:
+    """把 requests 异常翻译成用户能看懂的一句话，不带原始异常文本。"""
+    if isinstance(exc, requests.HTTPError):
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 403:
+            return "学校网关拒绝了服务器的访问（403），请稍后重试"
+        if status:
+            return f"学校统一身份认证返回异常（HTTP {status}），请稍后重试"
+        return f"{what}失败，请稍后重试"
+    if isinstance(exc, requests.Timeout):
+        return f"{what}超时，请稍后重试"
+    if isinstance(exc, requests.ConnectionError):
+        return f"{what}失败，请检查网络后重试"
+    return f"{what}失败，请稍后重试"
 # 与 lib/api_client.py 的 WEBVPN_TOKEN_RE 同源：token 是目标地址的十六进制编码
 TOKEN_RE = re.compile(r"/https/([0-9a-f]{32,})/")
 PROXIED_APP_PATH = "/qljfwapp/sys/lwAppointmentPublicPlace"
@@ -131,9 +195,10 @@ def _extract_error_message(html: str) -> str:
 class LoginAttempt:
     """一次在途的密码登录：持有 requests 会话与表单状态，只活 5 分钟。"""
 
-    def __init__(self, user_id: str) -> None:
+    def __init__(self, user_id: str, mode: str = "direct") -> None:
         self.attempt_id = secrets.token_urlsafe(24)
         self.user_id = user_id
+        self.mode = resolve_mode(mode)
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self.login_url = ""
@@ -143,14 +208,21 @@ class LoginAttempt:
         self.created_at = datetime.now()
         self.stage = "captcha"  # captcha -> sms -> done
 
+    @property
+    def direct(self) -> bool:
+        return self.mode == "direct"
+
     def expired(self) -> bool:
         return datetime.now() - self.created_at > ATTEMPT_TTL
 
     def captcha_image(self) -> str:
         """取一张新的图形验证码，返回 data URL（JPEG base64）。"""
         url = f"{self.cas_base}/getCaptcha.htl?{int(time.time() * 1000)}"
-        resp = self.session.get(url, timeout=15)
-        resp.raise_for_status()
+        try:
+            resp = self.session.get(url, timeout=15)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise UpstreamError(_friendly_message(exc, "获取图形验证码")) from exc
         return "data:image/jpeg;base64," + base64.b64encode(resp.content).decode()
 
 
@@ -172,8 +244,16 @@ def _drop_attempt(attempt_id: str) -> None:
 
 
 def _load_login_page(attempt: LoginAttempt) -> None:
-    resp = attempt.session.get(WEBVPN_ROOT + "/", timeout=20)
-    resp.raise_for_status()
+    """拉登录页并解析密码表单。direct 模式直连 CAS，webvpn 模式走 WebVPN 根。
+
+    上游网络错误与页面结构变化都抛 UpstreamError（非凭证错误）。
+    """
+    url = DIRECT_LOGIN_URL if attempt.direct else WEBVPN_ROOT + "/"
+    try:
+        resp = attempt.session.get(url, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc)) from exc
     attempt.login_url = resp.url
     attempt.cas_base = resp.url.split("/login")[0]
     parser = _FormParser()
@@ -192,8 +272,8 @@ def _load_login_page(attempt: LoginAttempt) -> None:
     if form is None:
         token = _find_token(resp.url, resp.text)
         if token:
-            raise RuntimeError("当前会话已登录，无需重复登录。")
-        raise RuntimeError("未找到密码登录表单，统一身份认证页面可能已改版。")
+            raise UpstreamError("当前会话已登录，无需重复登录。")
+        raise UpstreamError("未找到密码登录表单，统一身份认证页面可能已改版。")
     attempt.form = form
 
 
@@ -236,10 +316,19 @@ def _password_payload(attempt: LoginAttempt, captcha: str) -> Dict[str, str]:
 
 
 def _classify_login_response(attempt: LoginAttempt, resp: requests.Response) -> Dict:
-    """判断一次登录 POST 的结果：成功 / 要短信 / 验证码错 / 账号密码错。"""
-    token = _find_token(resp.url, *[h.url for h in resp.history], resp.text)
-    if token and "authserver/login" not in resp.url:
-        return {"status": "ok", "token": token}
+    """判断一次登录 POST 的结果：成功 / 要短信 / 验证码错 / 账号密码错。
+
+    成功判定：webvpn 模式看地址里是否出现代理 token 且已离开登录页；
+    direct 模式看最终地址是否已是 ehall（CAS 登录成功后带 ticket 跳回
+    ehall 校验，requests 跟随跳转，终点即 ehall 门户/首页）。
+    """
+    if attempt.direct:
+        if "authserver/login" not in resp.url and "ehall.hebau.edu.cn" in resp.url:
+            return {"status": "ok"}
+    else:
+        token = _find_token(resp.url, *[h.url for h in resp.history], resp.text)
+        if token and "authserver/login" not in resp.url:
+            return {"status": "ok", "token": token}
     text = resp.text or ""
     if "短信验证码已发送" in text or "dynamicLogin" in text and "selected_underline" in text:
         return {"status": "need_sms", "attempt_id": attempt.attempt_id}
@@ -256,48 +345,63 @@ def refresh_captcha(attempt_id: str) -> Dict:
     """给一次在途登录换一张新的图形验证码（验证码是一次性的）。"""
     attempt = get_attempt(attempt_id)
     if attempt is None:
-        return {"status": "error", "message": "登录已过期，请重新开始登录。"}
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
     try:
         return {"status": "ok", "captcha_image": attempt.captcha_image()}
-    except Exception as exc:
-        return {"status": "error", "message": f"获取验证码失败：{exc}"}
+    except UpstreamError as exc:
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    except Exception:
+        return {"status": "error", "message": "获取验证码失败，请稍后重试。",
+                "upstream_error": True}
 
 
-def start_login(user_id: str, password: str) -> Dict:
+def start_login(user_id: str, password: str, mode: Optional[str] = None) -> Dict:
     """开始一次密码登录：拉登录页，判断是否需要验证码。
 
     返回 need_captcha（带验证码图）或直接进入提交（极少数免验证码时）。
-    密码只在尝试对象里短暂持有。
+    密码只在尝试对象里短暂持有。上游错误返回 error + upstream_error，
+    不抛异常、不计入限流。
     """
-    attempt = LoginAttempt(user_id)
+    attempt = LoginAttempt(user_id, resolve_mode(mode))
     attempt.password = password
     _ATTEMPTS[attempt.attempt_id] = attempt
     try:
         _load_login_page(attempt)
-    except Exception:
+    except UpstreamError as exc:
         _drop_attempt(attempt.attempt_id)
-        raise
-    if _needs_captcha(attempt):
-        return {
-            "status": "need_captcha",
-            "attempt_id": attempt.attempt_id,
-            "captcha_image": attempt.captcha_image(),
-        }
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    try:
+        if _needs_captcha(attempt):
+            return {
+                "status": "need_captcha",
+                "attempt_id": attempt.attempt_id,
+                "captcha_image": attempt.captcha_image(),
+            }
+    except UpstreamError as exc:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": str(exc), "upstream_error": True}
     return submit_password(attempt.attempt_id, "")
 
 
 def submit_password(attempt_id: str, captcha: str) -> Dict:
-    """提交学号 + 密码（+ 图形验证码），返回 ok / need_sms / need_captcha / error。"""
+    """提交学号 + 密码（+ 图形验证码），返回 ok / need_sms / need_captcha / error。
+
+    上游网络错误返回 error + upstream_error（不计入限流）；只有 CAS 明确
+    说账号密码/验证码不对时，才是计入限流的凭证失败。
+    """
     attempt = get_attempt(attempt_id)
     if attempt is None:
-        return {"status": "error", "message": "登录已过期，请重新开始登录。"}
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
     payload = _password_payload(attempt, captcha)
     login_url = requests.compat.urljoin(attempt.login_url, attempt.form["action"] or attempt.login_url)
     try:
         resp = attempt.session.post(login_url, data=payload, timeout=20)
         resp.raise_for_status()
     except requests.RequestException as exc:
-        return {"status": "error", "message": f"连接统一身份认证失败：{exc}"}
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
     result = _classify_login_response(attempt, resp)
     if result["status"] in ("need_captcha", "need_sms"):
         # 图形验证码是一次性的：进入下一步前给前端一张新的（短信发送也要用它）
@@ -308,10 +412,14 @@ def submit_password(attempt_id: str, captcha: str) -> Dict:
     if result["status"] == "ok":
         try:
             result["session"] = _finalize_session(
-                attempt.session, result.pop("token"), attempt.user_id)
-        except Exception as exc:
+                attempt.session, result.pop("token", None), attempt.user_id, attempt.mode)
+        except UpstreamError as exc:
             _drop_attempt(attempt.attempt_id)
-            return {"status": "error", "message": f"登录成功但建立座位会话失败：{exc}"}
+            return {"status": "error", "message": str(exc), "upstream_error": True}
+        except Exception:
+            _drop_attempt(attempt.attempt_id)
+            return {"status": "error", "message": "登录成功但建立座位会话失败，请稍后重试。",
+                    "upstream_error": True}
         _drop_attempt(attempt.attempt_id)
     return result
 
@@ -320,7 +428,8 @@ def send_sms_code(attempt_id: str, captcha: str) -> Dict:
     """向学号绑定的手机发送短信验证码（需先过一次图形验证码）。"""
     attempt = get_attempt(attempt_id)
     if attempt is None:
-        return {"status": "error", "message": "登录已过期，请重新开始登录。"}
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
     mobile = encrypt_password(attempt.user_id, DEFAULT_SALT)
     try:
         resp = attempt.session.post(
@@ -329,11 +438,13 @@ def send_sms_code(attempt_id: str, captcha: str) -> Dict:
         )
         resp.raise_for_status()
     except requests.RequestException as exc:
-        return {"status": "error", "message": f"发送短信验证码失败：{exc}"}
+        return {"status": "error", "message": _friendly_message(exc, "发送短信验证码"),
+                "upstream_error": True}
     try:
         data = resp.json()
     except ValueError:
-        return {"status": "error", "message": "发送短信验证码失败：服务端返回异常。"}
+        return {"status": "error", "message": "发送短信验证码失败：服务端返回异常。",
+                "upstream_error": True}
     if data.get("success") or data.get("code") in ("0", 0) or data.get("status") == "ok":
         return {"status": "ok", "message": "短信验证码已发送，请查收。"}
     message = data.get("msg") or data.get("message") or "发送短信验证码失败，请重试。"
@@ -344,12 +455,15 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     """提交短信验证码完成登录。"""
     attempt = get_attempt(attempt_id)
     if attempt is None:
-        return {"status": "error", "message": "登录已过期，请重新开始登录。"}
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
     try:
-        resp = attempt.session.get(WEBVPN_ROOT + "/", timeout=20)
+        resp = attempt.session.get(
+            DIRECT_LOGIN_URL if attempt.direct else WEBVPN_ROOT + "/", timeout=20)
         resp.raise_for_status()
     except requests.RequestException as exc:
-        return {"status": "error", "message": f"连接统一身份认证失败：{exc}"}
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
     parser = _FormParser()
     parser.feed(resp.text)
     form = None
@@ -358,7 +472,8 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
             form = candidate
             break
     if form is None:
-        return {"status": "error", "message": "未找到短信验证码登录表单，页面可能已改版。"}
+        return {"status": "error", "message": "未找到短信验证码登录表单，页面可能已改版。",
+                "upstream_error": True}
     payload: Dict[str, str] = {}
     for name, spec in form["inputs"].items():
         if name == "dynamicCode":
@@ -374,7 +489,8 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
         resp = attempt.session.post(login_url, data=payload, timeout=20)
         resp.raise_for_status()
     except requests.RequestException as exc:
-        return {"status": "error", "message": f"连接统一身份认证失败：{exc}"}
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
     result = _classify_login_response(attempt, resp)
     if result["status"] in ("need_captcha", "need_sms"):
         try:
@@ -384,10 +500,14 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     if result["status"] == "ok":
         try:
             result["session"] = _finalize_session(
-                attempt.session, result.pop("token"), attempt.user_id)
-        except Exception as exc:
+                attempt.session, result.pop("token", None), attempt.user_id, attempt.mode)
+        except UpstreamError as exc:
             _drop_attempt(attempt.attempt_id)
-            return {"status": "error", "message": f"登录成功但建立座位会话失败：{exc}"}
+            return {"status": "error", "message": str(exc), "upstream_error": True}
+        except Exception:
+            _drop_attempt(attempt.attempt_id)
+            return {"status": "error", "message": "登录成功但建立座位会话失败，请稍后重试。",
+                    "upstream_error": True}
         _drop_attempt(attempt.attempt_id)
     return result
 
@@ -415,21 +535,56 @@ def _extract_profile(portal_html: str, user_id: str) -> Dict:
     return {"USER_ID": user_id, "USER_NAME": name, "DEPT_NAME": ""}
 
 
-def _finalize_session(session: requests.Session, portal_token: str, user_id: str = "") -> Dict:
-    """登录成功后：打开座位应用页建立子系统会话，收 webvpn3 Cookie。
+def _finalize_session(session: requests.Session, portal_token: Optional[str],
+                      user_id: str = "", mode: str = "webvpn") -> Dict:
+    """登录成功后建立座位会话，收 ehall 会话 Cookie。
 
-    返回可入库的会话数据：Cookie（JSON 列表）、座位应用代理 token、模式。
+    direct 模式：直接打开 ehall 座位应用页（CAS 登录成功后 ticket 已在
+    跳转链里校验过，会话 Cookie 落在 ehall.hebau.edu.cn 域名下）。
+    webvpn 模式：先打开门户页取座位应用的代理 token，再打开代理后的
+    座位应用页，Cookie 落在 webvpn3 域名下。
+
+    返回可入库的会话数据：Cookie（JSON 列表）、座位应用代理 token
+    （direct 模式为空）、模式。上游网络错误抛 UpstreamError。
     """
+    if mode == "direct":
+        try:
+            resp = session.get(EHALL_APP_URL, timeout=20)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise UpstreamError(_friendly_message(exc, "连接图书馆座位系统")) from exc
+        if "东校区数字化图书馆" not in resp.text and "数字化图书馆" not in resp.text:
+            log.warning("seat app page did not contain library name; cookies may be incomplete")
+        cookies = [
+            {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+            for c in session.cookies
+            if "ehall.hebau.edu.cn" in (c.domain or "")
+        ]
+        if not cookies:
+            raise UpstreamError("登录成功，但未取到图书馆会话 Cookie。")
+        return {
+            "cookies": cookies,
+            "webvpn_token": "",
+            "network_mode": "direct",
+            "base_url": EHALL_APP_BASE,
+            "profile": _extract_profile(resp.text, user_id),
+        }
     portal_url = f"{WEBVPN_ROOT}/https/{portal_token}/defaulta/index.html#/"
-    resp = session.get(portal_url, timeout=20)
-    resp.raise_for_status()
+    try:
+        resp = session.get(portal_url, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc, "连接学校门户")) from exc
     ehall_token = _find_token(resp.text)
     if not ehall_token:
         # 门户页可能不直接含链接时，再试一次座位应用入口页
-        raise RuntimeError("登录成功，但未在门户页找到座位预约入口。")
+        raise UpstreamError("登录成功，但未在门户页找到座位预约入口。")
     app_url = f"{WEBVPN_ROOT}/https/{ehall_token}{PROXIED_APP_PATH}/index.do"
-    resp = session.get(app_url, timeout=20)
-    resp.raise_for_status()
+    try:
+        resp = session.get(app_url, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc, "连接图书馆座位系统")) from exc
     if "东校区数字化图书馆" not in resp.text and "数字化图书馆" not in resp.text:
         log.warning("seat app page did not contain library name; cookies may be incomplete")
     cookies = [
@@ -438,7 +593,7 @@ def _finalize_session(session: requests.Session, portal_token: str, user_id: str
         if "webvpn3.hebau.edu.cn" in (c.domain or "")
     ]
     if not cookies:
-        raise RuntimeError("登录成功，但未取到 WebVPN 会话 Cookie。")
+        raise UpstreamError("登录成功，但未取到 WebVPN 会话 Cookie。")
     return {
         "cookies": cookies,
         "webvpn_token": ehall_token,

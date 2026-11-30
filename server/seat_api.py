@@ -52,7 +52,13 @@ def _record_book_attempt(user_id: str) -> None:
 
 
 def load_user_client(user_id: str) -> Tuple[APIClient, dict]:
-    """读出加密会话，建好已登录的 APIClient；同时返回会话数据字典。"""
+    """读出加密会话，建好已登录的 APIClient；同时返回会话数据字典。
+
+    按会话里存的 network_mode 建客户端：direct 模式直连 ehall
+    （Cookie 落在 ehall.hebau.edu.cn），webvpn 模式走代理
+    （Cookie 落在 webvpn3.hebau.edu.cn）。旧会话没有 network_mode
+    字段时默认 webvpn（上线前只存在 webvpn 会话）。
+    """
     row = db.get_user_session(user_id)
     if row is None:
         raise NoSession("请先登录")
@@ -69,14 +75,20 @@ def load_user_client(user_id: str) -> Tuple[APIClient, dict]:
         if expiry is not None and datetime.now() > expiry:
             db.delete_user_session(user_id)
             raise NoSession("登录已过期，请重新登录")
-    token = data.get("webvpn_token") or ""
-    if not token:
-        raise NoSession("会话缺少 WebVPN token，请重新登录")
-    client = APIClient(network_mode="webvpn", webvpn_token=token)
+    mode = data.get("network_mode") or "webvpn"
+    if mode == "direct":
+        client = APIClient(network_mode="campus")
+        default_domain = ".ehall.hebau.edu.cn"
+    else:
+        token = data.get("webvpn_token") or ""
+        if not token:
+            raise NoSession("会话缺少 WebVPN token，请重新登录")
+        client = APIClient(network_mode="webvpn", webvpn_token=token)
+        default_domain = ".webvpn3.hebau.edu.cn"
     for cookie in data.get("cookies", []):
         client.session.cookies.set(
             cookie.get("name", ""), cookie.get("value", ""),
-            domain=".webvpn3.hebau.edu.cn", path="/",
+            domain=cookie.get("domain") or default_domain, path="/",
         )
     client._cookie_loaded = True
     profile = data.get("profile") or {}

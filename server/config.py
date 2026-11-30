@@ -36,6 +36,13 @@ SESSION_ENCRYPTION_KEY = _env("SESSION_ENCRYPTION_KEY", "")
 USER_JWT_SECRET = _env("USER_JWT_SECRET", "")
 USER_JWT_EXPIRE_HOURS = int(_env("USER_JWT_EXPIRE_HOURS", "24") or 24)
 
+# -- Web 端登录网络模式：direct（直连 CAS + ehall，默认）| webvpn（经 WebVPN 代理）--
+# 2026-11-30：服务器 IP 被学校 WebVPN 网关 403 拦截，直连 CAS 实测可达，
+# 故默认改为直连；webvpn 模式保留作回退（改回 webvpn 即可）。
+SERVER_NETWORK_MODE = _env("SERVER_NETWORK_MODE", "direct").strip().lower()
+if SERVER_NETWORK_MODE not in ("direct", "webvpn"):
+    SERVER_NETWORK_MODE = "direct"
+
 # -- 密钥播种（首次启动写入 app_config，之后以库为准）--
 LICENSE_KEY = _env("LICENSE_KEY", "")
 

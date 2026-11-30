@@ -151,9 +151,26 @@ def test_password_payload_encrypts_and_clears_plaintext():
 
 
 def test_classify_login_response_ok():
-    attempt = cas_auth.LoginAttempt("2023214211506")
+    attempt = cas_auth.LoginAttempt("2023214211506", "webvpn")
     resp = FakeResponse(url=PORTAL_URL, text=PORTAL_HTML)
     assert cas_auth._classify_login_response(attempt, resp)["status"] == "ok"
+
+
+def test_classify_login_response_ok_direct():
+    attempt = cas_auth.LoginAttempt("2023214211506", "direct")
+    resp = FakeResponse(url="https://ehall.hebau.edu.cn/index.html#/", text=SEAT_APP_HTML)
+    assert cas_auth._classify_login_response(attempt, resp)["status"] == "ok"
+
+
+def test_classify_login_response_direct_stays_on_login_page():
+    attempt = cas_auth.LoginAttempt("2023214211506", "direct")
+    resp = FakeResponse(
+        url="https://cas.hebau.edu.cn/authserver/login?service=x",
+        text="<html><span>用户名或密码错误，请重试</span></html>",
+    )
+    result = cas_auth._classify_login_response(attempt, resp)
+    assert result["status"] == "error"
+    assert "用户名或密码错误" in result["message"]
 
 
 def test_classify_login_response_error_message():
@@ -168,14 +185,14 @@ def test_classify_login_response_error_message():
 
 
 def test_start_login_returns_captcha(fake_session):
-    result = cas_auth.start_login("2023214211506", "pw")
+    result = cas_auth.start_login("2023214211506", "pw", mode="webvpn")
     assert result["status"] == "need_captcha"
     assert result["captcha_image"].startswith("data:image/jpeg;base64,")
     assert cas_auth.get_attempt(result["attempt_id"]) is not None
 
 
 def test_full_login_flow_happy_path(fake_session):
-    started = cas_auth.start_login("2023214211506", "pw")
+    started = cas_auth.start_login("2023214211506", "pw", mode="webvpn")
     attempt = cas_auth.get_attempt(started["attempt_id"])
     attempt.session.cookies.set("wrdvpn", "x", domain="webvpn3.hebau.edu.cn")
     result = cas_auth.submit_password(started["attempt_id"], "1234")
@@ -190,3 +207,139 @@ def test_full_login_flow_happy_path(fake_session):
     _, payload = attempt.session.posts[0]
     assert payload["password"] != "pw"
     assert "passwordText" not in payload
+
+
+# ---------------------------------------------------------------------------
+# 直连模式（direct）：直连 CAS + 直连 ehall，绕过 WebVPN
+# ---------------------------------------------------------------------------
+
+DIRECT_LOGIN_PAGE_HTML = LOGIN_PAGE_HTML.replace(
+    'action="/https/aa/authserver/login"', 'action="/authserver/login"')
+EHALL_PORTAL_URL = "https://ehall.hebau.edu.cn/index.html#/"
+
+
+class DirectFakeSession(FakeSession):
+    """直连模式的假 requests.Session：CAS 直连地址 / ehall 直连地址。"""
+
+    def get(self, url, **kwargs):
+        if url == cas_auth.DIRECT_LOGIN_URL:
+            return FakeResponse(
+                url="https://cas.hebau.edu.cn/authserver/login?service=x",
+                text=DIRECT_LOGIN_PAGE_HTML,
+            )
+        if "checkNeedCaptcha" in url:
+            return FakeResponse(url=url, text='{"isNeed": true}', json_data={"isNeed": True})
+        if "getCaptcha.htl" in url:
+            return FakeResponse(url=url, content=b"\xff\xd8\xff\xe0fake-jpeg")
+        if url == cas_auth.EHALL_APP_URL:
+            return FakeResponse(url=url, text=SEAT_APP_HTML)
+        raise AssertionError(f"unexpected GET {url}")
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append((url, dict(data or {})))
+        if "authserver/login" in url:
+            resp = FakeResponse(url=EHALL_PORTAL_URL, text=SEAT_APP_HTML)
+            resp.history = [FakeResponse(url=url, text="")]
+            return resp
+        raise AssertionError(f"unexpected POST {url}")
+
+
+@pytest.fixture
+def direct_session(monkeypatch):
+    monkeypatch.setattr(cas_auth.requests, "Session", DirectFakeSession)
+    return DirectFakeSession()
+
+
+def test_direct_full_login_flow_happy_path(direct_session):
+    started = cas_auth.start_login("2023214211506", "pw", mode="direct")
+    assert started["status"] == "need_captcha"
+    attempt = cas_auth.get_attempt(started["attempt_id"])
+    assert attempt.direct is True
+    attempt.session.cookies.set("JSESSIONID", "x", domain="ehall.hebau.edu.cn")
+    result = cas_auth.submit_password(started["attempt_id"], "1234")
+    assert result["status"] == "ok"
+    session = result["session"]
+    assert session["network_mode"] == "direct"
+    assert session["webvpn_token"] == ""
+    assert session["base_url"] == cas_auth.EHALL_APP_BASE
+    assert session["cookies"][0]["domain"] == "ehall.hebau.edu.cn"
+    assert cas_auth.get_attempt(started["attempt_id"]) is None
+    _, payload = attempt.session.posts[0]
+    assert payload["password"] != "pw"
+    assert "passwordText" not in payload
+
+
+def test_start_login_defaults_to_direct(direct_session, monkeypatch):
+    monkeypatch.setattr("server.config.SERVER_NETWORK_MODE", "direct")
+    result = cas_auth.start_login("2023214211506", "pw")
+    assert result["status"] == "need_captcha"
+    assert cas_auth.get_attempt(result["attempt_id"]).direct is True
+
+
+def test_resolve_mode():
+    assert cas_auth.resolve_mode() == "direct"
+    assert cas_auth.resolve_mode("webvpn") == "webvpn"
+    assert cas_auth.resolve_mode("direct") == "direct"
+    assert cas_auth.resolve_mode("bogus") == "direct"
+
+
+def test_resolve_mode_reads_config(monkeypatch):
+    monkeypatch.setattr("server.config.SERVER_NETWORK_MODE", "webvpn")
+    assert cas_auth.resolve_mode() == "webvpn"
+    monkeypatch.setattr("server.config.SERVER_NETWORK_MODE", "bogus")
+    assert cas_auth.resolve_mode() == "direct"
+
+
+def test_friendly_message_maps_upstream_errors():
+    err = cas_auth.requests.HTTPError("403 Client Error")
+    err.response = FakeResponse(status_code=403, text="访问被拒绝")
+    assert "学校网关拒绝了服务器的访问" in cas_auth._friendly_message(err)
+    assert "超时" in cas_auth._friendly_message(cas_auth.requests.Timeout())
+    assert "连接学校统一身份认证失败" in cas_auth._friendly_message(
+        cas_auth.requests.ConnectionError())
+
+
+class ForbiddenSession(FakeSession):
+    """WebVPN 根被网关 403 拦截：每次请求都抛带 403 响应的 HTTPError。"""
+
+    def get(self, url, **kwargs):
+        err = cas_auth.requests.HTTPError("403 Client Error: Forbidden")
+        err.response = FakeResponse(url=url, status_code=403, text="访问被拒绝")
+        raise err
+
+    def post(self, url, data=None, **kwargs):
+        err = cas_auth.requests.HTTPError("403 Client Error: Forbidden")
+        err.response = FakeResponse(url=url, status_code=403, text="访问被拒绝")
+        raise err
+
+
+def test_webvpn_403_returns_upstream_error_not_500(monkeypatch):
+    monkeypatch.setattr(cas_auth.requests, "Session", ForbiddenSession)
+    before = set(cas_auth._ATTEMPTS)
+    result = cas_auth.start_login("2023214211506", "pw", mode="webvpn")
+    assert result["status"] == "error"
+    assert result.get("upstream_error") is True
+    assert "学校网关拒绝了服务器的访问" in result["message"]
+    # 失败的尝试已丢弃，不留半截登录态
+    assert set(cas_auth._ATTEMPTS) == before
+
+
+def test_submit_password_403_returns_upstream_error(monkeypatch):
+    monkeypatch.setattr(cas_auth.requests, "Session", ForbiddenSession)
+    attempt = cas_auth.LoginAttempt("2023214211506", "webvpn")
+    attempt.form = {"action": "/authserver/login", "inputs": {
+        "username": {"type": "text", "value": ""},
+        "password": {"type": "hidden", "value": ""},
+        "captcha": {"type": "text", "value": ""},
+        "pwdEncryptSalt": {"type": "hidden", "value": "KFhWTLkS91Svl5jG"},
+    }}
+    attempt.login_url = "https://webvpn3.hebau.edu.cn/https/aa/authserver/login"
+    attempt.password = "pw"
+    cas_auth._ATTEMPTS[attempt.attempt_id] = attempt
+    try:
+        result = cas_auth.submit_password(attempt.attempt_id, "1234")
+    finally:
+        cas_auth._ATTEMPTS.pop(attempt.attempt_id, None)
+    assert result["status"] == "error"
+    assert result.get("upstream_error") is True
+    assert "学校网关拒绝了服务器的访问" in result["message"]

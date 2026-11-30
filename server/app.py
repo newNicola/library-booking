@@ -285,7 +285,10 @@ def _handle_login_result(user_id: str, result: dict):
     if status == "ok":
         return _finish_login(user_id, result.get("session") or {})
     if status == "error":
-        _record_login_failure(user_id)
+        # 只有真实的凭证失败才计入限流；上游网络错误（403、超时、页面改版、
+        # 建会话失败等）不计——否则一次网关故障就能把账号锁住。
+        if not result.get("upstream_error"):
+            _record_login_failure(user_id)
         return _json({"status": "fail", "msg": result.get("message", "登录失败")}, 400)
     return _json({"status": "ok", **{k: v for k, v in result.items() if k != "session"}})
 
