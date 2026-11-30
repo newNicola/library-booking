@@ -204,4 +204,111 @@ def test_admin_route_rejects_user_token(client, monkeypatch):
     assert response.status_code == 401
 
 
+def test_user_login_returns_captcha(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "start_login",
+        lambda uid, pw: {"status": "need_captcha", "attempt_id": "a1",
+                         "captcha_image": "data:image/jpeg;base64,xxx"},
+    )
+
+    response = client.post("/api/user/login", json={"user_id": "2023214211506", "password": "pw"})
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["status"] == "need_captcha"
+    assert body["attempt_id"] == "a1"
+
+
+def test_user_login_rejects_empty_password(client):
+    response = client.post("/api/user/login", json={"user_id": "2023214211506", "password": ""})
+
+    assert response.status_code == 400
+
+
+def test_user_login_rate_limits_after_failures(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "start_login",
+        lambda uid, pw: {"status": "error", "message": "用户名或密码错误"},
+    )
+    for _ in range(5):
+        response = client.post("/api/user/login", json={"user_id": "rate-limit-user", "password": "pw"})
+        assert response.status_code == 400
+    response = client.post("/api/user/login", json={"user_id": "rate-limit-user", "password": "pw"})
+    assert response.status_code == 429
+
+
+def test_user_login_password_success_issues_token(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "USER_JWT_SECRET", "u" * 32)
+
+    class FakeAttempt:
+        user_id = "2023214211506"
+
+    monkeypatch.setattr(app_module.cas_auth, "get_attempt", lambda aid: FakeAttempt())
+    monkeypatch.setattr(
+        app_module.cas_auth, "submit_password",
+        lambda aid, captcha: {"status": "ok", "session": {
+            "cookies": [], "webvpn_token": "t" * 68, "network_mode": "webvpn"}},
+    )
+    monkeypatch.setattr(app_module.session_crypto, "encrypt_session", lambda s: "enc")
+    saved = {}
+    monkeypatch.setattr(app_module.db, "save_user_session",
+                        lambda *a: saved.update({"args": a}))
+    monkeypatch.setattr(app_module.db, "log_activity", lambda *a, **k: None)
+
+    response = client.post("/api/user/login/password",
+                           json={"attempt_id": "a1", "captcha": "1234"})
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["status"] == "ok"
+    assert body["user_id"] == "2023214211506"
+    assert body["token"]
+    assert saved["args"][0] == "2023214211506"
+
+
+def test_user_session_and_logout(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "USER_JWT_SECRET", "u" * 32)
+    token = app_module.auth.make_user_token("2023214211506")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    monkeypatch.setattr(app_module.db, "get_user_session", lambda uid: None)
+    response = client.get("/api/user/session", headers=headers)
+    assert response.get_json()["logged_in"] is False
+
+    monkeypatch.setattr(
+        app_module.db, "get_user_session",
+        lambda uid: {"network_mode": "webvpn", "expires_at": "2026-12-07 12:00:00"},
+    )
+    response = client.get("/api/user/session", headers=headers)
+    assert response.get_json()["logged_in"] is True
+
+    deleted = {}
+    monkeypatch.setattr(app_module.db, "delete_user_session", lambda uid: deleted.update({"uid": uid}))
+    monkeypatch.setattr(app_module.db, "log_activity", lambda *a, **k: None)
+    response = client.post("/api/user/logout", headers=headers)
+    assert response.status_code == 200
+    assert deleted["uid"] == "2023214211506"
+
+
+def test_admin_activities_lists_rows(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
+    token = app_module.auth.make_token("admin")
+    monkeypatch.setattr(
+        app_module.db, "list_activities",
+        lambda page, size, uid, action: (1, [{
+            "id": 1, "created_at": "2026-11-30 12:00:00",
+            "user_id": "2023214211506", "action": "login",
+            "detail": "Web 端登录成功", "source": "web",
+        }]),
+    )
+
+    response = client.get("/api/admin/activities",
+                          headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["total"] == 1
+    assert body["rows"][0]["action"] == "login"
+
+
 

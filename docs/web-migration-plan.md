@@ -13,6 +13,19 @@
 - 不做成公开服务。初期只给现在用的几个人（他本人 + 三四位朋友），不拉新。
 - 不动图书馆的规则，只换操作入口。
 
+## 1.1 兼容性红线（2026-11-30 用户明确要求：不要影响之前客户端的正常使用）
+
+- 桌面客户端现有接口（`/check_key`、`/check_ban`、`/log_booking`、
+  `/announcements`、`/health`）的行为、请求格式、返回格式一律不变；
+  新接口只加 `/api/user/*` 与 `/api/admin/activities`，不动旧路由。
+- 数据库迁移只做加法：新表、新列（带默认值），不改旧列、不删数据；
+  桌面版上报的日志（`source='desktop'`）与 Web 端（`source='web'`）分开记。
+- 服务端继续在 `5000` 端口提供 HTTP（Nginx 只做 TLS 终止与反代），直到客户端
+  默认值翻转 https 的那次发版；翻转前桌面客户端仍走 http，不中断。
+- 部署新代码前必须先核对线上 `.env` 与库状态：`JWT_SECRET ≥32`、库里有密钥、
+  `admins` 表有管理员，否则 `wsgi.py` 的启动校验会拒绝启动、直接断掉桌面客户端。
+  部署后第一时间用桌面客户端做一次密钥校验回归。
+
 ## 2. 现状盘点（以代码为准）
 
 ### 2.1 客户端（`main.py`、`lib/`）
@@ -123,18 +136,30 @@ Web 端时代是“不修不能上线”。**2026-11-30 阶段 1 已全部完成
 - 未做的部署动作（需在服务器上操作，见 `server/README.md` 第 6 节）：Nginx + 证书
   上线、客户端默认值翻转 https。做一次备份恢复演练（MySQL 备份 + 恢复）也留到部署时。
 
-### 阶段 2：服务端会话层
+### 阶段 2：服务端会话层（🚧 进行中，2026-11-30；用户改定：先做学号密码登录，扫码暂不做）
 
 - 新表 `user_sessions`（见 6 节）：每用户一条，存加密后的 Cookie 与 WebVPN token、过期时间。
-- 登录流程（按优先级）：
-  1. **扫码登录（首选）**：统一身份认证页支持扫码登录，服务端出二维码，用户用学校 App 扫，
-     服务端轮询等会话建立。密码不经过服务端。
-  2. **密码登录（备选）**：服务端代理 CAS 登录页，用户在服务端转发的表单输密码；
-     密码只过内存、不落盘、不记日志，登录成功立即丢弃。
+- 活动日志表 `user_activities`：登录/退出/预约/取消都记一条（谁、什么时候、做了什么），
+  后台 `/api/admin/activities` 可按学号、动作筛选查看。
+- 登录流程（学号密码，2026-11-30 对线上 CAS 登录页实测，见 `server/cas_auth.py`）：
+  1. **密码登录**：GET WebVPN 门户 → CAS 登录页（4 个表单，密码登录用
+     `cllt=userNameLogin`）；密码不直接提交，页面 JS 用 AES-128-CBC 加密后放进隐藏字段
+     `password`（密钥是页面里的 `pwdEncryptSalt`，每页不同；算法 `encryptAES` 已在
+     `server/cas_auth.py` 用 Python 复刻：明文 = 64 随机字符 + 密码，key = 盐，iv 随机 16 字符，
+     输出 base64）。图形验证码基本每次都要：`GET {cas}/getCaptcha.htl?<ts>` 取图，
+     `GET {cas}/checkNeedCaptcha.htl?username=X` 预判是否需要。
+  2. **短信验证码（新设备/新 IP 时 CAS 要求）**：`POST {cas}/dynamicCode/getDynamicCode.htl`，
+     `mobile` = 同样 AES 加密的学号（固定盐 `DEFAULT_SALT="rjBFAaHsNkKAhpoi"`），
+     `captcha` = 图形验证码；提交时 `dynamicCode` 字段带短信码。
+  3. 成功后打开座位应用页建立子系统会话，收 webvpn3 域名 Cookie 入库。
+  密码只在内存里走，加密提交后立即清除；登录尝试只在内存存 5 分钟；密码登录接口限流
+  （同一学号 10 分钟内 5 次失败即锁定 10 分钟）。
 - 会话刷新与过期：复用 `api_client` 的 `expired` 信号；过期后前端提示重新登录，
   不自动拿旧密码重试（服务端本来也不存密码）。
-- 会话加密：Fernet（`cryptography` 库）或 AES-GCM，密钥走环境变量
+- 会话加密：Fernet（`cryptography` 库），密钥走环境变量
   `SESSION_ENCRYPTION_KEY`，与 `JWT_SECRET` 分开；轮换时支持双密钥过渡。
+- 兼容性：旧接口、旧表一律不动（见 1.1 节）；`bookings` 只加 `source`/`status` 两列
+  （带默认值），`init_db` 对已部署旧库用 information_schema 检查后幂等补列。
 
 ### 阶段 3：订座 API 上服务端
 

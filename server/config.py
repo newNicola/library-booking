@@ -29,7 +29,9 @@ DB_NAME = _env("DB_NAME", "library_seat")
 JWT_SECRET = _env("JWT_SECRET", "")
 JWT_EXPIRE_HOURS = int(_env("JWT_EXPIRE_HOURS", "24") or 24)
 
-# -- 用户侧 JWT（Web 端登录态，与后台 admin JWT 分开签发，见 server/auth.py）--
+# -- Web 端用户会话加密（Fernet 密钥，阶段 2 用户登录必需）--
+# 生成：python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+SESSION_ENCRYPTION_KEY = _env("SESSION_ENCRYPTION_KEY", "")
 # 阶段 2 用户登录上线前可不设；一旦设置，必须是 ≥32 字符且与 JWT_SECRET 不同的强随机串。
 USER_JWT_SECRET = _env("USER_JWT_SECRET", "")
 USER_JWT_EXPIRE_HOURS = int(_env("USER_JWT_EXPIRE_HOURS", "24") or 24)
@@ -98,4 +100,13 @@ def validate_production_config() -> None:
                 "USER_JWT_SECRET 必须与 JWT_SECRET 不同，用户 token 与管理员 token "
                 "必须分开签发。"
             )
+    if SESSION_ENCRYPTION_KEY:
+        import base64
+
+        try:
+            raw = base64.urlsafe_b64decode(SESSION_ENCRYPTION_KEY.encode())
+        except Exception as exc:
+            raise RuntimeError("SESSION_ENCRYPTION_KEY 不是合法的 Fernet 密钥。") from exc
+        if len(raw) != 32:
+            raise RuntimeError("SESSION_ENCRYPTION_KEY 不是合法的 Fernet 密钥（须为 32 字节）。")
 

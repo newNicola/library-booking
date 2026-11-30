@@ -13,13 +13,14 @@
 """
 
 import hmac
+import json
 import os
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from flask import Flask, g, jsonify, request, send_from_directory
 
-from . import auth, config, db
+from . import auth, cas_auth, config, db, session_crypto
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_DIR, "frontend", "dist")
@@ -231,6 +232,169 @@ def api_login():
 @auth.login_required
 def api_me():
     return _json({"status": "ok", "username": g.admin_username})
+
+
+# ---------------------------------------------------------------------------
+# Web 端用户登录与会话（学号密码登录，阶段 2）
+# ---------------------------------------------------------------------------
+# 密码只在内存里走：登录尝试对象 5 分钟过期，入库的只有加密后的 Cookie。
+# 桌面客户端接口（/check_key、/check_ban、/log_booking 等）一律不动。
+
+_LOGIN_FAILURE_WINDOW = timedelta(minutes=10)
+_LOGIN_FAILURE_LIMIT = 5
+_login_failures: dict = {}
+
+
+def _login_rate_limited(user_id: str) -> bool:
+    now = datetime.now()
+    attempts = [t for t in _login_failures.get(user_id, []) if now - t < _LOGIN_FAILURE_WINDOW]
+    _login_failures[user_id] = attempts
+    return len(attempts) >= _LOGIN_FAILURE_LIMIT
+
+
+def _record_login_failure(user_id: str) -> None:
+    _login_failures.setdefault(user_id, []).append(datetime.now())
+
+
+def _finish_login(user_id: str, session_data: dict):
+    """登录成功：加密会话入库、记活动、签发用户 token。"""
+    try:
+        enc = session_crypto.encrypt_session(json.dumps(session_data))
+    except RuntimeError as exc:
+        return _json({"status": "error", "msg": str(exc)}, 500)
+    expires_at = datetime.now() + timedelta(days=7)  # 与 CAS rememberMe 信任期对齐
+    db.save_user_session(
+        user_id, enc, session_data.get("webvpn_token", ""),
+        session_data.get("network_mode", "webvpn"),
+        expires_at.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    db.log_activity(user_id, "login", "Web 端登录成功")
+    return _json({
+        "status": "ok",
+        "token": auth.make_user_token(user_id),
+        "user_id": user_id,
+        "expires_at": expires_at.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
+
+def _handle_login_result(user_id: str, result: dict):
+    status = result.get("status")
+    if status == "ok":
+        return _finish_login(user_id, result.get("session") or {})
+    if status == "error":
+        _record_login_failure(user_id)
+        return _json({"status": "fail", "msg": result.get("message", "登录失败")}, 400)
+    return _json({"status": "ok", **{k: v for k, v in result.items() if k != "session"}})
+
+
+@app.route("/api/user/login", methods=["POST"])
+def api_user_login():
+    data = request.get_json(silent=True) or {}
+    try:
+        user_id = _clean_text(data, "user_id", 64)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    password = data.get("password") or ""
+    if not isinstance(password, str) or not password or len(password) > 512:
+        return _json({"status": "fail", "msg": "密码格式错误"}, 400)
+    if _login_rate_limited(user_id):
+        return _json({"status": "fail", "msg": "登录尝试过多，请 10 分钟后再试"}, 429)
+    try:
+        result = cas_auth.start_login(user_id, password)
+    except RuntimeError as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 500)
+    except Exception:
+        app.logger.exception("user login failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    return _handle_login_result(user_id, result)
+
+
+@app.route("/api/user/login/password", methods=["POST"])
+def api_user_login_password():
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+        captcha = _clean_text(data, "captcha", 16)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    attempt = cas_auth.get_attempt(attempt_id)
+    if attempt is None:
+        return _json({"status": "fail", "msg": "登录已过期，请重新开始登录。"}, 400)
+    try:
+        result = cas_auth.submit_password(attempt_id, captcha)
+    except Exception:
+        app.logger.exception("user login submit failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    return _handle_login_result(attempt.user_id, result)
+
+
+@app.route("/api/user/login/sms/send", methods=["POST"])
+def api_user_login_sms_send():
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+        captcha = _clean_text(data, "captcha", 16)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    result = cas_auth.send_sms_code(attempt_id, captcha)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "发送失败")}, 400)
+    return _json({"status": "ok", "message": result.get("message", "短信验证码已发送")})
+
+
+@app.route("/api/user/login/sms", methods=["POST"])
+def api_user_login_sms():
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+        code = _clean_text(data, "code", 16)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    attempt = cas_auth.get_attempt(attempt_id)
+    if attempt is None:
+        return _json({"status": "fail", "msg": "登录已过期，请重新开始登录。"}, 400)
+    try:
+        result = cas_auth.submit_sms_code(attempt_id, code)
+    except Exception:
+        app.logger.exception("user login sms submit failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    return _handle_login_result(attempt.user_id, result)
+
+
+@app.route("/api/user/session", methods=["GET"])
+@auth.user_login_required
+def api_user_session():
+    row = db.get_user_session(g.user_id)
+    if row is None:
+        return _json({"status": "ok", "logged_in": False})
+    return _json({
+        "status": "ok",
+        "logged_in": True,
+        "network_mode": row.get("network_mode", ""),
+        "expires_at": str(row.get("expires_at") or ""),
+    })
+
+
+@app.route("/api/user/logout", methods=["POST"])
+@auth.user_login_required
+def api_user_logout():
+    db.delete_user_session(g.user_id)
+    db.log_activity(g.user_id, "logout", "Web 端退出登录")
+    return _json({"status": "ok"})
+
+
+@app.route("/api/admin/activities", methods=["GET"])
+@auth.login_required
+def api_admin_activities():
+    page = max(1, request.args.get("page", 1, type=int))
+    page_size = min(100, max(1, request.args.get("page_size", 20, type=int)))
+    user_id = request.args.get("user_id", "").strip()[:64]
+    action = request.args.get("action", "").strip()[:32]
+    total, rows = db.list_activities(page, page_size, user_id, action)
+    return _json({
+        "status": "ok", "total": total, "page": page,
+        "page_size": page_size, "rows": rows,
+    })
 
 
 @app.route("/api/key", methods=["GET"])

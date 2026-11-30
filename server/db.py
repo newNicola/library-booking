@@ -66,6 +66,8 @@ def init_db() -> None:
           date       DATE         NULL,
           begin      TIME         NULL,
           end        TIME         NULL,
+          source     VARCHAR(16)  NOT NULL DEFAULT 'desktop',
+          status     VARCHAR(16)  NOT NULL DEFAULT 'ok',
           KEY idx_user_id    (user_id),
           KEY idx_date_id    (date, id),
           KEY idx_created_at (created_at)
@@ -95,10 +97,37 @@ def init_db() -> None:
           KEY idx_published (is_published, id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """,
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+          user_id      VARCHAR(64)  NOT NULL PRIMARY KEY,
+          enc_cookies  TEXT         NOT NULL,
+          webvpn_token VARCHAR(128) NULL,
+          network_mode VARCHAR(16)  NOT NULL DEFAULT 'webvpn',
+          expires_at   DATETIME     NULL,
+          updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                 ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS user_activities (
+          id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+          created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          user_id    VARCHAR(64)  NULL,
+          action     VARCHAR(32)  NOT NULL,
+          detail     VARCHAR(512) NULL,
+          source     VARCHAR(16)  NOT NULL DEFAULT 'web',
+          KEY idx_user_created (user_id, created_at),
+          KEY idx_action_created (action, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """,
     ]
     with engine.begin() as conn:
         for stmt in ddl:
             conn.execute(text(stmt))
+
+        # 兼容性：已部署的旧库没有 bookings.source/status 列时补上；
+        # 新安装的 CREATE TABLE 已含这两列时跳过。只做加法，不动旧数据。
+        _ensure_bookings_columns(conn)
 
         # 播种密钥：无 license_key 行时，用环境变量 LICENSE_KEY 兜底
         row = conn.execute(
@@ -156,6 +185,27 @@ def init_db() -> None:
                     "ADMIN_USERNAME=%s 不存在且 admins 表非空，跳过播种",
                     config.ADMIN_USERNAME,
                 )
+
+
+def _ensure_bookings_columns(conn) -> None:
+    """已部署旧库补列：bookings.source/status 缺失时才 ALTER（幂等）。"""
+    rows = conn.execute(
+        text(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bookings'"
+        )
+    ).fetchall()
+    existing = {row[0] for row in rows}
+    if "source" not in existing:
+        conn.execute(
+            text("ALTER TABLE bookings ADD COLUMN source VARCHAR(16) NOT NULL DEFAULT 'desktop'")
+        )
+        log.info("added bookings.source column")
+    if "status" not in existing:
+        conn.execute(
+            text("ALTER TABLE bookings ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'ok'")
+        )
+        log.info("added bookings.status column")
 
 
 def check_health() -> bool:
@@ -500,3 +550,85 @@ def get_stats() -> dict:
             "active_bans": active_bans,
             "total_bans": total_bans,
         }
+
+
+# ---------------------------------------------------------------------------
+# Web 端用户会话（Cookie 已加密，只存密文）
+# ---------------------------------------------------------------------------
+
+def save_user_session(user_id: str, enc_cookies: str, webvpn_token: str,
+                      network_mode: str, expires_at: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO user_sessions "
+                "(user_id, enc_cookies, webvpn_token, network_mode, expires_at) "
+                "VALUES (:u, :c, :t, :m, :e) "
+                "ON DUPLICATE KEY UPDATE enc_cookies=:c, webvpn_token=:t, "
+                "network_mode=:m, expires_at=:e"
+            ),
+            {"u": user_id, "c": enc_cookies, "t": webvpn_token or None,
+             "m": network_mode, "e": expires_at or None},
+        )
+
+
+def get_user_session(user_id: str):
+    """返回一行 user_sessions（dict），没有则返回 None。"""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT * FROM user_sessions WHERE user_id=:u"), {"u": user_id}
+        ).mappings().first()
+        return dict(row) if row else None
+
+
+def delete_user_session(user_id: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM user_sessions WHERE user_id=:u"), {"u": user_id})
+
+
+# ---------------------------------------------------------------------------
+# 用户使用活动（后台可查：谁、什么时候、做了什么）
+# ---------------------------------------------------------------------------
+
+def log_activity(user_id: str, action: str, detail: str = "", source: str = "web") -> None:
+    """记一条用户活动；写库失败只记日志，不阻断主流程。"""
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO user_activities (user_id, action, detail, source) "
+                    "VALUES (:u, :a, :d, :s)"
+                ),
+                {"u": user_id or None, "a": action, "d": (detail or "")[:512], "s": source},
+            )
+    except Exception:
+        log.warning("log_activity failed", exc_info=True)
+
+
+def list_activities(page: int, page_size: int, user_id: str = "",
+                    action: str = ""):
+    """分页查活动（最新在前），返回 (total, rows)。"""
+    where = []
+    params: dict = {}
+    if user_id:
+        where.append("user_id=:u")
+        params["u"] = user_id
+    if action:
+        where.append("action=:a")
+        params["a"] = action
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    with engine.connect() as conn:
+        total = conn.execute(
+            text(f"SELECT COUNT(*) FROM user_activities {clause}"), params
+        ).scalar() or 0
+        params["limit"] = page_size
+        params["offset"] = (page - 1) * page_size
+        rows = conn.execute(
+            text(
+                "SELECT id, created_at, user_id, action, detail, source "
+                "FROM user_activities "
+                f"{clause} ORDER BY id DESC LIMIT :limit OFFSET :offset"
+            ),
+            params,
+        ).mappings().all()
+        return total, [_serialize_row(dict(r)) for r in rows]
