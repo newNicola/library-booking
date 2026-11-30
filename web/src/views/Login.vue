@@ -30,6 +30,7 @@
           <img :src="captchaImage" alt="验证码" class="captcha-img" @click="refreshCaptcha" />
           <el-button link type="primary" @click="refreshCaptcha">换一张</el-button>
         </div>
+        <p class="hint">验证码很快过期，输完尽快点继续；字母按图上大小写输入；看不清点图片换一张。</p>
         <el-form @submit.prevent="submitCaptcha">
           <el-form-item>
             <el-input v-model="captcha" placeholder="验证码" size="large" inputmode="text" autocapitalize="off" autocorrect="off" autocomplete="off" clearable @keyup.enter="submitCaptcha" />
@@ -113,6 +114,10 @@ function handleResult(data) {
     captchaImage.value = data.captcha_image || ''
     captcha.value = ''
     step.value = 2
+    // 首次进入（start_login）不带 message，不提示；提交失败带 message，要说清楚
+    if (data.message) {
+      ElMessage.warning(data.message)
+    }
     return
   }
   if (data.status === 'need_sms') {

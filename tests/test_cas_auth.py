@@ -184,6 +184,20 @@ def test_classify_login_response_error_message():
     assert "用户名或密码错误" in result["message"]
 
 
+def test_classify_login_response_captcha_no_error_text():
+    # 学校 CAS 在验证码错（或密码错）时经常不显示任何错误文案，只回登录页；
+    # 此时只能回 need_captcha，但文案必须提醒同时检查密码，否则用户会在
+    # “换一张新验证码”里无限循环（2026-11-30 用户实测）。
+    attempt = cas_auth.LoginAttempt("2023214211506", "direct")
+    resp = FakeResponse(
+        url="https://cas.hebau.edu.cn/authserver/login?service=x",
+        text="<html><form><input name='captcha'></form>扫码登录 账号登录</html>",
+    )
+    result = cas_auth._classify_login_response(attempt, resp)
+    assert result["status"] == "need_captcha"
+    assert "检查密码" in result["message"]
+
+
 def test_start_login_returns_captcha(fake_session):
     result = cas_auth.start_login("2023214211506", "pw", mode="webvpn")
     assert result["status"] == "need_captcha"

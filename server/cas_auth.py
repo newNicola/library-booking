@@ -337,7 +337,7 @@ def _classify_login_response(attempt: LoginAttempt, resp: requests.Response) -> 
         return {"status": "error", "message": message}
     if "captcha" in text.lower() or "验证码" in text:
         return {"status": "need_captcha", "attempt_id": attempt.attempt_id,
-                "message": "图形验证码错误或已过期，请重新输入。"}
+                "message": "验证码错误或已过期，请重新输入；如果反复失败，也请检查密码是否输对。"}
     return {"status": "error", "message": "登录未成功，请检查学号、密码与验证码后重试。"}
 
 
