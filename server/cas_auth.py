@@ -204,7 +204,7 @@ class LoginAttempt:
         self.login_url = ""
         self.cas_base = ""
         self.form: Dict = {}
-        self.password = ""  # 明文只在加密提交前短暂持有，随后立即清空
+        self.password = ""  # 明文在 attempt 存活期间持有，结束时清空（见 _drop_attempt / get_attempt）
         self.created_at = datetime.now()
         self.stage = "captcha"  # captcha -> sms -> done
 
@@ -232,7 +232,9 @@ _ATTEMPTS: Dict[str, LoginAttempt] = {}
 def get_attempt(attempt_id: str) -> Optional[LoginAttempt]:
     attempt = _ATTEMPTS.get(attempt_id or "")
     if attempt is None or attempt.expired():
-        _ATTEMPTS.pop(attempt_id or "", None)
+        old = _ATTEMPTS.pop(attempt_id or "", None)
+        if old is not None:
+            old.password = ""
         return None
     return attempt
 
@@ -294,8 +296,12 @@ def _password_payload(attempt: LoginAttempt, captcha: str) -> Dict[str, str]:
     for name, spec in attempt.form["inputs"].items():
         if name == "pwdEncryptSalt":
             salt = spec["value"]
+    # 注意：不要在这里清空明文密码。验证码错/密码错都会回 need_captcha，
+    # 用户要在同一次 attempt 里换一张验证码重试；一旦清空，重试提交的是
+    # 空密码的加密值，会永远登录失败（2026-11-30 用户实测的无限循环）。
+    # 密码只在 attempt 结束时清空：_drop_attempt（成功/上游错误）与
+    # get_attempt 丢弃过期 attempt 时；attempt 最多存活 5 分钟。
     encrypted = encrypt_password(attempt.password, salt)
-    attempt.password = ""
     payload: Dict[str, str] = {}
     for name, spec in attempt.form["inputs"].items():
         if name == "password":

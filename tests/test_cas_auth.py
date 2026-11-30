@@ -135,19 +135,75 @@ def test_find_token_extracts_proxied_token():
     assert cas_auth._find_token("https://example.com/") is None
 
 
-def test_password_payload_encrypts_and_clears_plaintext():
+def test_password_payload_encrypts_and_keeps_plaintext_for_retry():
+    # 密码必须在 attempt 里保留到登录结束：验证码错会回 need_captcha，
+    # 用户换一张验证码重试时仍要提交真实密码；若在此清空，重试提交的
+    # 是空密码的加密值，会无限循环（2026-11-30 用户实测）。
     attempt = cas_auth.LoginAttempt("2023214211506")
     parser = cas_auth._FormParser()
     parser.feed(LOGIN_PAGE_HTML)
     attempt.form = parser.forms[0]
     attempt.password = "mysecret"
     payload = cas_auth._password_payload(attempt, "1234")
-    assert attempt.password == ""
+    assert attempt.password == "mysecret"
     assert payload["username"] == "2023214211506"
     assert payload["captcha"] == "1234"
     assert payload["rememberMe"] == "true"
     assert payload["password"] and payload["password"] != "mysecret"
     assert "passwordText" not in payload
+
+
+def _decrypt_password_field(token: str, salt: str) -> str:
+    raw = base64.b64decode(token)
+    cipher = Cipher(algorithms.AES(salt.encode()), modes.CBC(b"B" * 16))
+    dec = cipher.decryptor()
+    padded = dec.update(raw) + dec.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plain = unpadder.update(padded) + unpadder.finalize()
+    return plain.decode()
+
+
+class RetryFakeSession(FakeSession):
+    """第一次登录提交只回登录页（验证码错，无错误文案），第二次才成功。"""
+
+    def __init__(self):
+        super().__init__()
+        self.login_posts = 0
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append((url, dict(data or {})))
+        if "authserver/login" in url:
+            self.login_posts += 1
+            if self.login_posts == 1:
+                return FakeResponse(
+                    url=url,
+                    text="<html><form><input name='captcha'></form>扫码登录 账号登录</html>",
+                )
+            resp = FakeResponse(url=PORTAL_URL, text=PORTAL_HTML)
+            resp.history = [FakeResponse(url=url, text="")]
+            return resp
+        raise AssertionError(f"unexpected POST {url}")
+
+
+def test_retry_after_wrong_captcha_resubmits_real_password(monkeypatch):
+    # 回归：第一次验证码错后，重试必须仍提交真实密码的加密值，而不是空密码。
+    monkeypatch.setattr(cas_auth, "_random_string", lambda n: "A" * 64 if n == 64 else "B" * 16)
+    monkeypatch.setattr(cas_auth.requests, "Session", RetryFakeSession)
+    started = cas_auth.start_login("2023214211506", "pw", mode="webvpn")
+    assert started["status"] == "need_captcha"
+    attempt = cas_auth.get_attempt(started["attempt_id"])
+    attempt.session.cookies.set("wrdvpn", "x", domain="webvpn3.hebau.edu.cn")
+    first = cas_auth.submit_password(started["attempt_id"], "wrong")
+    assert first["status"] == "need_captcha"
+    attempt = cas_auth.get_attempt(started["attempt_id"])
+    assert attempt is not None and attempt.password == "pw"
+    second = cas_auth.submit_password(started["attempt_id"], "1234")
+    assert second["status"] == "ok"
+    _, payload1 = attempt.session.posts[0]
+    _, payload2 = attempt.session.posts[1]
+    salt = "KFhWTLkS91Svl5jG"
+    assert _decrypt_password_field(payload1["password"], salt) == "A" * 64 + "pw"
+    assert _decrypt_password_field(payload2["password"], salt) == "A" * 64 + "pw"
 
 
 def test_classify_login_response_ok():
