@@ -376,12 +376,20 @@ class BookingApp:
             elapsed = 0
             logged_in = False
             webvpn_token = ""
+            content_fallback_tried = False
             while elapsed < login_timeout:
                 time.sleep(poll_interval)
                 elapsed += poll_interval
                 try:
                     if webvpn:
                         webvpn_token = extract_webvpn_token(page.url) or ""
+                        if not webvpn_token and not content_fallback_tried:
+                            # 地址栏没有 token 时再看 Cookie：已登录的门户会留下
+                            # webvpn3 域的会话 Cookie，token 从页面里的座位应用链接里找
+                            cookies = context.cookies()
+                            if any("webvpn3" in c.get("domain", "") for c in cookies):
+                                content_fallback_tried = True
+                                webvpn_token = extract_webvpn_token(page.content()) or ""
                         if webvpn_token:
                             logged_in = True
                             self.queue.put(("result", "检测到 WebVPN 登录成功"))
@@ -401,7 +409,10 @@ class BookingApp:
                     self.root.after(0, lambda r=remain: self.status_bar.set_step(f"等待登录 ({r}s)..."))
 
             if not logged_in:
-                self.queue.put(("result", "等待超时，请重新登录"))
+                if webvpn:
+                    self.queue.put(("result", "等待超时：未检测到 WebVPN 登录，请确认已在门户完成登录后重试"))
+                else:
+                    self.queue.put(("result", "等待超时，请重新登录（校外请在设置里切换到 WebVPN 代理后重试）"))
                 context.close()
                 browser.close()
                 pw.stop()

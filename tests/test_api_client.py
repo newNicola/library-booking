@@ -16,12 +16,12 @@ from lib.sub_floor_fallback import get_fallback_sub_floors
 
 
 class FakeResponse:
-    def __init__(self, payload: bytes, status_code: int = 200):
+    def __init__(self, payload: bytes, status_code: int = 200, headers=None):
         self.content = payload
         self.text = payload.decode("utf-8", errors="replace")
         self.status_code = status_code
         self.url = "https://ehall.hebau.edu.cn/api"
-        self.headers = {"Content-Type": "application/json"}
+        self.headers = headers if headers is not None else {"Content-Type": "application/json"}
 
     def raise_for_status(self):
         return None
@@ -161,29 +161,40 @@ def test_webvpn_mode_uses_proxied_url(monkeypatch):
 
 
 def test_detect_network_mode(monkeypatch):
-    class ReachableSession:
+    class FakeSession:
+        def __init__(self, response=None, error=None):
+            self.response = response
+            self.error = error
+            self.calls = []
+
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             return False
 
-        def get(self, *args, **kwargs):
-            return FakeResponse(b"ok")
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if self.error is not None:
+                raise self.error
+            return self.response
 
-    class BrokenSession:
-        def __enter__(self):
-            return self
+    # 校内：302 到 CAS（未登录的正常跳转）或 200 都算直连通
+    # 校外：302 到 webvpn3 是学校边缘转发，不算直连通
+    cases = [
+        (FakeResponse(b"", 302, {"Location": "https://cas.hebau.edu.cn/authserver/login?service=x"}), "campus"),
+        (FakeResponse(b"", 200), "campus"),
+        (FakeResponse(b"", 302, {"Location": "https://webvpn3.hebau.edu.cn/https/abc/authserver/login"}), "webvpn"),
+    ]
+    for response, expected in cases:
+        session = FakeSession(response=response)
+        monkeypatch.setattr(requests, "Session", lambda: session)
+        assert detect_network_mode() == expected
+        url, kwargs = session.calls[0]
+        assert kwargs.get("allow_redirects") is False
+        assert "lwAppointmentPublicPlace" in url
 
-        def __exit__(self, *args):
-            return False
-
-        def get(self, *args, **kwargs):
-            raise requests.ConnectionError("no route")
-
-    monkeypatch.setattr(requests, "Session", ReachableSession)
-    assert detect_network_mode() == "campus"
-    monkeypatch.setattr(requests, "Session", BrokenSession)
+    monkeypatch.setattr(requests, "Session", lambda: FakeSession(error=requests.ConnectionError("no route")))
     assert detect_network_mode() == "webvpn"
 
 

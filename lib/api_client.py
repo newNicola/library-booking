@@ -96,16 +96,28 @@ def normalize_network_mode(value: str) -> str:
 
 
 def detect_network_mode(timeout: float = 5.0) -> str:
-    """探测直连 ehall 是否通：能连上返回 campus，否则返回 webvpn。
+    """探测直连 ehall 是否通：通返回 campus，否则返回 webvpn。
 
-    任何 HTTP 响应（哪怕是跳转/错误页）都算“通”；只有建连失败/超时才算不通。
+    注意两个坑，都是实测踩出来的（2026-11-30，热点环境）：
+    - /login 未登录时会 302 到统一身份认证，requests 默认跟随跳转，而校外时
+      学校边缘会把请求转到 WebVPN 的 CAS 登录页（同样返回 200），所以必须
+      禁止跟随跳转，只看 ehall 本身有没有应答。
+    - 即便 ehall 本身应答了 302，也要看 Location：指向 webvpn3 的是校外
+      边缘转发，不算直连通；指向 cas.hebau.edu.cn 的才是校内。
     """
     try:
         with requests.Session() as session:
-            session.get("https://ehall.hebau.edu.cn/login", timeout=timeout)
-        return "campus"
+            resp = session.get(
+                "https://ehall.hebau.edu.cn/qljfwapp/sys/lwAppointmentPublicPlace/index.do",
+                timeout=timeout,
+                allow_redirects=False,
+            )
     except requests.RequestException:
         return "webvpn"
+    location = resp.headers.get("Location") or ""
+    if "webvpn3.hebau.edu.cn" in location:
+        return "webvpn"
+    return "campus"
 
 def _load_json(path: str) -> dict:
     return read_sensitive_json(path)
