@@ -579,6 +579,21 @@ def _diag_reauth_page(html: str) -> str:
     return f"forms={forms} links={links[:5]} refresh={refresh} text={plain!r}"
 
 
+def _diag_save_reauth_page(attempt_id: str, html: str) -> str:
+    # TEMP-DIAG 2026-11-30：把 reAuth 整页 HTML 原样存到服务器 /tmp，
+    # 供静态研究找 MFA（短信）发送/验证端点——页里的 <script> 引用才是
+    # 接口的真实出处。页里不含密码与 Cookie；诊断完删除本函数与文件。
+    # 返回写出的文件路径（测试用）。
+    path = f"/tmp/reauth_{(attempt_id or '')[:8]}.html"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html or "")
+        log.warning("qr reAuth page saved: %s (%d bytes)", path, len(html or ""))
+    except Exception as exc:
+        log.warning("qr reAuth page save failed: %s", exc)
+    return path
+
+
 def _qr_get_token(attempt: LoginAttempt, uuid: str = "") -> str:
     """取二维码 token（即下一个 uuid）。首次传空串，刷新传当前 uuid。"""
     url = f"{attempt.cas_base}/qrCode/getToken?ts={int(time.time() * 1000)}"
@@ -726,6 +741,8 @@ def poll_qr_status(attempt_id: str) -> Dict:
     if "reAuth" in (resp.url or ""):
         # TEMP-DIAG 2026-11-30：扫码提交后被 CAS 带到二次确认页，记下页结构
         log.warning("qr reAuth page: %s", _diag_reauth_page(resp.text))
+        # TEMP-DIAG 2026-11-30：整页原样存 /tmp，供静态研究找 MFA 端点
+        _diag_save_reauth_page(attempt.attempt_id, resp.text)
     if result["status"] == "need_captcha":
         # 扫码提交被打回登录页（uuid 过期等）：按二维码失效处理，让用户刷新重扫。
         return {"status": "qr_expired", "attempt_id": attempt.attempt_id,

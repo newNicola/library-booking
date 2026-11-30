@@ -537,3 +537,20 @@ def test_qr_submit_url_includes_display_and_service():
     url = cas_auth._qr_submit_url(attempt)
     assert url.startswith("https://cas.hebau.edu.cn/authserver/login?display=qrLogin&service=")
     assert "ehall.hebau.edu.cn" in url
+
+
+def test_diag_save_reauth_page_writes_raw_html(tmp_path, monkeypatch):
+    # TEMP-DIAG 2026-11-30：reAuth 整页原样落盘，供静态研究找 MFA 端点。
+    import os
+
+    path = cas_auth._diag_save_reauth_page(
+        "abcdefgh12345678", "<html><script src=\"/x/reAuth.js\"></script>你好，贾延昭</html>")
+    try:
+        assert path == "/tmp/reauth_abcdefgh.html"
+        assert os.path.isfile(path)
+        with open(path, encoding="utf-8") as f:
+            saved = f.read()
+        assert "/x/reAuth.js" in saved and "贾延昭" in saved
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
