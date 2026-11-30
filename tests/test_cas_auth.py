@@ -681,6 +681,25 @@ def test_mfa_sms_send_switches_type_and_sends(monkeypatch):
     assert attempt.reauth_type == "3"
 
 
+def test_mfa_sms_send_accepts_string_code_from_change(monkeypatch):
+    # 真机回归：reAuth.js 里切方式成功是 data.code==1（JS 宽松相等），
+    # 学校可能返回字符串 "1"；Python 的 ==1 会把它判失败。
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    real_post = attempt.session.post
+
+    def string_code_post(url, data=None, **kwargs):
+        if "reAuthCheck/changeReAuthType.do" in url:
+            attempt.session.posts.append((url, dict(data or {})))
+            return FakeResponse(url=url, text="",
+                                json_data={"code": "1", "data": {"reAuthType": "3"}})
+        return real_post(url, data=data, **kwargs)
+
+    attempt.session.post = string_code_post
+    result = cas_auth.send_mfa_sms(started["attempt_id"])
+    assert result["status"] == "ok"
+    assert attempt.reauth_type == "3"
+
+
 def test_mfa_sms_send_code_time_fail(monkeypatch):
     started, _attempt = _start_qr_to_reauth(
         monkeypatch, ["1"], sms_send={"res": "code_time_fail",

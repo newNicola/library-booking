@@ -773,8 +773,16 @@ def _reauth_change_type(attempt: LoginAttempt, reauth_type: str) -> Dict:
     except ValueError:
         return {"status": "error", "message": "切换验证方式失败：服务端返回异常。",
                 "upstream_error": True}
-    if data.get("code") == 1 and isinstance(data.get("data"), dict):
-        attempt.reauth_type = str(data["data"].get("reAuthType", reauth_type))
+    # TEMP-DIAG 2026-11-30：切方式的真实返回形状。reAuth.js 里是 JS 的
+    # data.code==1（宽松相等，"1" 也算成功），Python 的 ==1 会把字符串
+    # "1" 判失败；且 data 不一定是 dict。先记下真实返回再容错。
+    log.warning("mfa change type -> HTTP %s body=%.300s", resp.status_code, resp.text)
+    code = data.get("code")
+    if code == 1 or code == "1":
+        new_type = reauth_type
+        if isinstance(data.get("data"), dict):
+            new_type = str(data["data"].get("reAuthType", reauth_type))
+        attempt.reauth_type = new_type
         return {"status": "ok"}
     message = (data.get("message") or data.get("msg")
                or "切换验证方式失败，请重新扫码。")
@@ -815,6 +823,8 @@ def send_mfa_sms(attempt_id: str) -> Dict:
     except ValueError:
         return {"status": "error", "message": "发送短信验证码失败：服务端返回异常。",
                 "upstream_error": True}
+    # TEMP-DIAG 2026-11-30：记下发短信的真实返回，便于定位下一步失败
+    log.warning("mfa send sms -> res=%s body=%.300s", data.get("res"), resp.text)
     res = data.get("res")
     message = str(data.get("returnMessage") or "")
     if res == "success":
