@@ -15,6 +15,8 @@ export const updateVersion = (minClientVersion) => request.put('/version', { min
 
 export const getLogs = (params) => request.get('/logs', { params })
 
+export const getActivities = (params) => request.get('/admin/activities', { params })
+
 export const getBans = (params) => request.get('/bans', { params })
 
 export const addBan = (data) => request.post('/bans', data)

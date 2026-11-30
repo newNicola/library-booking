@@ -54,6 +54,7 @@ const menuItems = [
   { path: '/key', label: '密钥管理' },
   { path: '/version', label: '版本管理' },
   { path: '/logs', label: '日志查看' },
+  { path: '/activities', label: '用户活动' },
   { path: '/bans', label: '封禁管理' },
   { path: '/announcements', label: '公告管理' },
 ]
