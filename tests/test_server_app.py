@@ -311,6 +311,35 @@ def test_admin_activities_lists_rows(client, monkeypatch):
     assert body["rows"][0]["action"] == "login"
 
 
+def test_user_login_captcha_refresh(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "refresh_captcha",
+        lambda aid: {"status": "ok", "captcha_image": "data:image/jpeg;base64,yyy"},
+    )
+
+    response = client.post("/api/user/login/captcha/refresh", json={"attempt_id": "a1"})
+
+    assert response.status_code == 200
+    assert response.get_json()["captcha_image"].startswith("data:image/jpeg")
+
+
+def test_spa_routing_user_and_admin(client, monkeypatch, tmp_path):
+    web_dir = tmp_path / "web"
+    admin_dir = tmp_path / "admin"
+    web_dir.mkdir()
+    admin_dir.mkdir()
+    (web_dir / "index.html").write_text("<html>user app</html>", encoding="utf-8")
+    (admin_dir / "index.html").write_text("<html>admin app</html>", encoding="utf-8")
+    monkeypatch.setattr(app_module, "WEB_DIST_DIR", str(web_dir))
+    monkeypatch.setattr(app_module, "ADMIN_DIST_DIR", str(admin_dir))
+
+    assert b"user app" in client.get("/").data
+    assert b"user app" in client.get("/records").data
+    assert b"admin app" in client.get("/admin").data
+    assert b"admin app" in client.get("/admin/logs").data
+    assert client.get("/api/unknown").status_code == 404
+
+
 def _user_token(monkeypatch):
     monkeypatch.setattr(app_module.config, "USER_JWT_SECRET", "u" * 32)
     return app_module.auth.make_user_token("2023214211506")

@@ -252,6 +252,17 @@ def _classify_login_response(attempt: LoginAttempt, resp: requests.Response) -> 
     return {"status": "error", "message": "登录未成功，请检查学号、密码与验证码后重试。"}
 
 
+def refresh_captcha(attempt_id: str) -> Dict:
+    """给一次在途登录换一张新的图形验证码（验证码是一次性的）。"""
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。"}
+    try:
+        return {"status": "ok", "captcha_image": attempt.captcha_image()}
+    except Exception as exc:
+        return {"status": "error", "message": f"获取验证码失败：{exc}"}
+
+
 def start_login(user_id: str, password: str) -> Dict:
     """开始一次密码登录：拉登录页，判断是否需要验证码。
 
@@ -288,7 +299,8 @@ def submit_password(attempt_id: str, captcha: str) -> Dict:
     except requests.RequestException as exc:
         return {"status": "error", "message": f"连接统一身份认证失败：{exc}"}
     result = _classify_login_response(attempt, resp)
-    if result["status"] == "need_captcha":
+    if result["status"] in ("need_captcha", "need_sms"):
+        # 图形验证码是一次性的：进入下一步前给前端一张新的（短信发送也要用它）
         try:
             result["captcha_image"] = attempt.captcha_image()
         except Exception:
@@ -364,6 +376,11 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     except requests.RequestException as exc:
         return {"status": "error", "message": f"连接统一身份认证失败：{exc}"}
     result = _classify_login_response(attempt, resp)
+    if result["status"] in ("need_captcha", "need_sms"):
+        try:
+            result["captcha_image"] = attempt.captcha_image()
+        except Exception:
+            pass
     if result["status"] == "ok":
         try:
             result["session"] = _finalize_session(

@@ -23,7 +23,9 @@ from flask import Flask, g, jsonify, request, send_from_directory
 from . import auth, cas_auth, config, db, seat_api, session_crypto
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DIST_DIR = os.path.join(BASE_DIR, "frontend", "dist")
+# 用户端（手机预约）在根路径 /；后台管理在 /admin
+WEB_DIST_DIR = os.path.join(os.path.dirname(BASE_DIR), "web", "dist")
+ADMIN_DIST_DIR = os.path.join(BASE_DIR, "frontend", "dist")
 
 app = Flask(__name__, static_folder=None)
 app.config["JSON_AS_ASCII"] = False
@@ -308,6 +310,19 @@ def api_user_login():
         app.logger.exception("user login failed")
         return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
     return _handle_login_result(user_id, result)
+
+
+@app.route("/api/user/login/captcha/refresh", methods=["POST"])
+def api_user_login_captcha_refresh():
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    result = cas_auth.refresh_captcha(attempt_id)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "获取验证码失败")}, 400)
+    return _json({"status": "ok", "captcha_image": result.get("captcha_image", "")})
 
 
 @app.route("/api/user/login/password", methods=["POST"])
@@ -729,22 +744,34 @@ def api_stats():
 # 静态托管 Vue3 构建产物（SPA fallback）
 # ---------------------------------------------------------------------------
 
+@app.route("/admin", defaults={"path": ""})
+@app.route("/admin/<path:path>")
+def admin_spa(path):
+    """后台管理 SPA（server/frontend 的构建产物）。"""
+    if path and os.path.isfile(os.path.join(ADMIN_DIST_DIR, path)):
+        return send_from_directory(ADMIN_DIST_DIR, path)
+    index = os.path.join(ADMIN_DIST_DIR, "index.html")
+    if os.path.isfile(index):
+        return send_from_directory(ADMIN_DIST_DIR, "index.html")
+    return "后台前端未构建：请先运行 server/frontend/ 的 npm run build", 503
+
+
 @app.route("/", defaults={"path": ""})
 @app.route("/<path:path>")
 def spa(path):
     # API / 公开接口不在静态托管范围内
     if path.startswith((
-        "api/", "check_key", "log_booking", "health", "logs"
+        "api/", "check_key", "log_booking", "health", "logs", "admin",
     )):
         return _json({"status": "fail", "msg": "Not Found"}, 404)
 
-    if path and os.path.isfile(os.path.join(DIST_DIR, path)):
-        return send_from_directory(DIST_DIR, path)
+    if path and os.path.isfile(os.path.join(WEB_DIST_DIR, path)):
+        return send_from_directory(WEB_DIST_DIR, path)
 
-    index = os.path.join(DIST_DIR, "index.html")
+    index = os.path.join(WEB_DIST_DIR, "index.html")
     if os.path.isfile(index):
-        return send_from_directory(DIST_DIR, "index.html")
-    return "前端未构建：请先运行 frontend/ 的 npm run build", 503
+        return send_from_directory(WEB_DIST_DIR, "index.html")
+    return "前端未构建：请先运行 web/ 的 npm run build", 503
 
 
 if __name__ == "__main__":
