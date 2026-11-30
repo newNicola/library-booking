@@ -874,6 +874,8 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
         resp = attempt.session.post(
             f"{attempt.cas_base}/reAuthCheck/reAuthSubmit.do",
             data=payload, timeout=20)
+        # TEMP-DIAG 2026-11-30：记下短信提交的真实返回，定位 403 在哪一步
+        log.warning("mfa submit -> HTTP %s body=%.300s", resp.status_code, resp.text)
         resp.raise_for_status()
     except requests.RequestException as exc:
         return {"status": "error", "message": _friendly_message(exc),
@@ -892,6 +894,9 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
         resp = attempt.session.get(
             f"{attempt.cas_base}/login",
             params={"service": params.get("service", "")}, timeout=20)
+        # TEMP-DIAG 2026-11-30：记下验证通过后回登录页的落点
+        log.warning("mfa back to login -> HTTP %s final=%s",
+                    resp.status_code, _diag_url(resp.url))
         resp.raise_for_status()
     except requests.RequestException as exc:
         return {"status": "error", "message": _friendly_message(exc),
