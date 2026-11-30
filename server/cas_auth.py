@@ -544,6 +544,18 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
 # 学号在登录成功后才从座位应用页提取，提不到时暂存会话等前端补填。
 # ---------------------------------------------------------------------------
 
+def _diag_url(url: str) -> str:
+    # TEMP-DIAG 2026-11-30：定位扫码确认后 403 的位置，诊断完删除。
+    # 只记 host + path，不记 query（里面可能有 ticket）。
+    try:
+        from urllib.parse import urlparse
+
+        p = urlparse(url or "")
+        return f"{p.scheme}://{p.netloc}{p.path}"
+    except Exception:
+        return "?"
+
+
 def _qr_get_token(attempt: LoginAttempt, uuid: str = "") -> str:
     """取二维码 token（即下一个 uuid）。首次传空串，刷新传当前 uuid。"""
     url = f"{attempt.cas_base}/qrCode/getToken?ts={int(time.time() * 1000)}"
@@ -660,6 +672,9 @@ def poll_qr_status(attempt_id: str) -> Dict:
         resp = attempt.session.get(url, params={"uuid": attempt.qr_uuid}, timeout=8)
         resp.raise_for_status()
     except requests.RequestException as exc:
+        # TEMP-DIAG 2026-11-30
+        _s = exc.response.status_code if getattr(exc, "response", None) is not None else None
+        log.warning("qr getStatus failed: HTTP %s", _s)
         return {"status": "error", "message": _friendly_message(exc, "查询扫码状态"),
                 "upstream_error": True}
     status = (resp.text or "").strip()
@@ -672,11 +687,19 @@ def poll_qr_status(attempt_id: str) -> Dict:
     try:
         resp = attempt.session.post(
             _qr_submit_url(attempt), data=_qr_payload(attempt), timeout=20)
+        # TEMP-DIAG 2026-11-30：定位扫码确认后 403 的位置，诊断完删除
+        log.warning("qr submit -> HTTP %s final=%s hops=%s",
+                    resp.status_code, _diag_url(resp.url),
+                    [h.status_code for h in resp.history])
         resp.raise_for_status()
     except requests.RequestException as exc:
+        # TEMP-DIAG 2026-11-30
+        _s = exc.response.status_code if getattr(exc, "response", None) is not None else None
+        log.warning("qr submit failed: HTTP %s", _s)
         return {"status": "error", "message": _friendly_message(exc),
                 "upstream_error": True}
     result = _classify_login_response(attempt, resp)
+    log.warning("qr classify -> %s", result.get("status"))  # TEMP-DIAG 2026-11-30
     if result["status"] == "need_captcha":
         # 扫码提交被打回登录页（uuid 过期等）：按二维码失效处理，让用户刷新重扫。
         return {"status": "qr_expired", "attempt_id": attempt.attempt_id,
@@ -779,8 +802,14 @@ def _finalize_session(session: requests.Session, portal_token: Optional[str],
     if mode == "direct":
         try:
             resp = session.get(EHALL_APP_URL, timeout=20)
+            # TEMP-DIAG 2026-11-30：定位扫码确认后 403 的位置，诊断完删除
+            log.warning("finalize ehall -> HTTP %s final=%s",
+                        resp.status_code, _diag_url(resp.url))
             resp.raise_for_status()
         except requests.RequestException as exc:
+            # TEMP-DIAG 2026-11-30
+            _s = exc.response.status_code if getattr(exc, "response", None) is not None else None
+            log.warning("finalize ehall failed: HTTP %s", _s)
             raise UpstreamError(_friendly_message(exc, "连接图书馆座位系统")) from exc
         if "东校区数字化图书馆" not in resp.text and "数字化图书馆" not in resp.text:
             log.warning("seat app page did not contain library name; cookies may be incomplete")
