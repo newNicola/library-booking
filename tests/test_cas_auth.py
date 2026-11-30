@@ -591,11 +591,15 @@ class MfaFakeSession(QrDirectFakeSession):
 
     def __init__(self, qr_statuses=None, seat_app_html=None, sms_send=None):
         super().__init__(qr_statuses, seat_app_html)
+        self.gets = []
         self.sms_send = sms_send if sms_send is not None else {
             "res": "success", "returnMessage": "短信验证码已发送",
             "mobile": "138****0000", "codeTime": 60}
 
     def get(self, url, **kwargs):
+        if "bfp/info" in url:
+            self.gets.append((url, kwargs.get("params") or {}))
+            return FakeResponse(url=url, text="", json_data={"code": 1})
         if url.startswith(cas_auth.CAS_ROOT + "/authserver/login") and "?" not in url:
             # 验证通过后回到登录页（service 在 params 里），CAS 带 ticket 跳回 ehall 门户。
             # 带 ?service= 的是拉登录页（_load_login_page），走父类分支。
@@ -709,6 +713,26 @@ def test_mfa_sms_send_code_time_fail(monkeypatch):
     assert result["status"] == "error"
     assert "操作过于频繁" in result["message"]
     assert result["code_time"] == 60
+
+
+def test_browser_fingerprint_is_stable_md5_upper():
+    fp = cas_auth._browser_fingerprint()
+    assert len(fp) == 32 and fp == fp.upper()
+    assert all(c in "0123456789ABCDEF" for c in fp)
+    assert cas_auth._browser_fingerprint() == fp
+
+
+def test_mfa_sms_verify_registers_browser_fingerprint(monkeypatch):
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    cas_auth.send_mfa_sms(started["attempt_id"])
+    result = cas_auth.submit_mfa_sms(started["attempt_id"], "123456")
+    assert result["status"] == "ok"
+    bfp_calls = [(u, p) for u, p in attempt.session.gets if "bfp/info" in u]
+    assert len(bfp_calls) == 1
+    assert bfp_calls[0][1].get("bfp") == cas_auth._browser_fingerprint()
+    cookie = attempt.session.cookies.get(
+        "MULTIFACTOR_BROWSER_FINGERPRINT", domain="cas.hebau.edu.cn")
+    assert cookie == cas_auth._browser_fingerprint()
 
 
 def test_mfa_sms_verify_success_completes_login(monkeypatch):

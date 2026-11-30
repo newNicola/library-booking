@@ -63,6 +63,7 @@
 """
 
 import base64
+import hashlib
 import logging
 import re
 import secrets
@@ -841,6 +842,44 @@ def send_mfa_sms(attempt_id: str) -> Dict:
             "message": message or "发送短信验证码失败，请重试。"}
 
 
+def _browser_fingerprint() -> str:
+    """按 common-header.js 的 createMixHash 复刻浏览器指纹。
+
+    真浏览器在每个 CAS 页加载时生成指纹（UA 解析 + navigator 信息 +
+    canvas 指纹混成 MD5 大写），经 /bfp/info 登记并存入
+    MULTIFACTOR_BROWSER_FINGERPRINT Cookie（30 天）；requests 客户端
+    从不带它。canvas 部分无法在服务端复现浏览器渲染，取固定值——
+    服务端只存比对字符串，无法独立校验 canvas 渲染结果；各分量取与
+    本流程 iPhone Safari UA 一致的值，保证同一设备每次算出同一指纹。
+    """
+    canvas_hash = hashlib.md5(b"wisedu-canvas").hexdigest().upper()
+    items = ["Mobile Safari", "WebKit", "iOS", "-", "mobile", "iPhone",
+             "Apple", "iPhone", "zh-CN", "6", "5", "0", canvas_hash]
+    return hashlib.md5("|".join(items).encode("utf-8")).hexdigest().upper()
+
+
+def _register_browser_fingerprint(attempt: LoginAttempt) -> None:
+    """把浏览器指纹登记到 CAS（复刻 common-header.js 的 setBFP）。
+
+    GET {cas}/bfp/info?bfp=<指纹>，服务端登记并（按 JS 逻辑）下发
+    MULTIFACTOR_BROWSER_FINGERPRINT Cookie；为稳妥再显式写一份。
+    登记失败不抛错（指纹只是辅助信号，不应阻断登录）。
+    """
+    fingerprint = _browser_fingerprint()
+    try:
+        resp = attempt.session.get(
+            f"{attempt.cas_base}/bfp/info",
+            params={"bfp": fingerprint}, timeout=20)
+        # TEMP-DIAG 2026-11-30：指纹登记是否成功
+        log.warning("mfa bfp info -> HTTP %s body=%.200s",
+                    resp.status_code, resp.text)
+    except requests.RequestException:
+        pass
+    attempt.session.cookies.set(
+        "MULTIFACTOR_BROWSER_FINGERPRINT", fingerprint,
+        domain="cas.hebau.edu.cn", path="/")
+
+
 def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
     """提交 reAuth 短信验证码完成扫码登录（复刻 reAuth.js doLogin）。
 
@@ -896,6 +935,11 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
         # CAS 没给 ticket、还是 ehall 不认 ticket。
         _cookies = sorted({(c.name, c.domain) for c in attempt.session.cookies})
         log.warning("mfa cookies before login: %s", _cookies)
+        # 2026-11-30 16:08 实测：UA/Referer 改了也没用，CAS 仍不给 ticket。
+        # 剩下的最大差异是浏览器指纹：真浏览器每页加载时生成指纹并经
+        # /bfp/info 登记、存入 MULTIFACTOR_BROWSER_FINGERPRINT Cookie，
+        # requests 从不带它。先登记一份再回登录页，看是否改观。
+        _register_browser_fingerprint(attempt)
         # 2026-11-30 16:04 实测：有 CASTGC，但 CAS 仍把 /login?service=...
         # 302 回登录页、不给 ticket，随后 ehall 跳 webvpn3 得 403。
         # 浏览器导航会带浏览器 UA 与 Referer（reAuth 页），requests
