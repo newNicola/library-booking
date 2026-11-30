@@ -311,4 +311,106 @@ def test_admin_activities_lists_rows(client, monkeypatch):
     assert body["rows"][0]["action"] == "login"
 
 
+def _user_token(monkeypatch):
+    monkeypatch.setattr(app_module.config, "USER_JWT_SECRET", "u" * 32)
+    return app_module.auth.make_user_token("2023214211506")
+
+
+def test_seats_floors_returns_rows(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "get_floors",
+                        lambda uid: {"status": "ok", "rows": [{"PLACE_WID": "p1"}]})
+
+    response = client.get("/api/seats/floors", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    assert response.get_json()["rows"][0]["PLACE_WID"] == "p1"
+
+
+def test_seats_floors_expired_session_is_401(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "get_floors",
+                        lambda uid: {"status": "expired", "msg": "登录已过期，请重新登录"})
+
+    response = client.get("/api/seats/floors", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+
+
+def test_seats_requires_login(client):
+    response = client.get("/api/seats/floors")
+
+    assert response.status_code == 401
+
+
+def test_seats_book_rejects_incomplete_params(client, monkeypatch):
+    token = _user_token(monkeypatch)
+
+    response = client.post("/api/seats/book", json={"seat_num": "C-4-08"},
+                           headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 400
+
+
+def test_seats_book_need_profile(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "book_seat",
+                        lambda uid, p: {"status": "need_profile", "msg": "首次预约需要姓名与院系"})
+
+    response = client.post("/api/seats/book", json={
+        "place_wid": "p1", "floor_wid": "sw1", "floor_num": "三层-东区-C区",
+        "seat_wid": "s1", "seat_num": "C-4-08",
+        "date": "2026-12-04", "begin": "08:00", "end": "09:59",
+    }, headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 400
+    assert response.get_json()["status"] == "need_profile"
+
+
+def test_seats_book_success(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "book_seat",
+                        lambda uid, p: {"status": "ok", "msg": "预约成功"})
+
+    response = client.post("/api/seats/book", json={
+        "place_wid": "p1", "floor_wid": "sw1", "floor_num": "三层-东区-C区",
+        "seat_wid": "s1", "seat_num": "C-4-08",
+        "date": "2026-12-04", "begin": "08:00", "end": "09:59",
+    }, headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"
+
+
+def test_seats_records_and_cancel(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "get_records",
+                        lambda uid, d, page=1: {"status": "ok", "total": 1, "rows": []})
+    monkeypatch.setattr(app_module.seat_api, "cancel_booking",
+                        lambda uid, w, e, d="", s="": {"status": "ok", "msg": "取消成功"})
+
+    response = client.get("/api/seats/records?date=2026-12-04",
+                          headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert response.get_json()["total"] == 1
+
+    response = client.post("/api/seats/cancel",
+                           json={"wid": "w1", "ending_date": "2026-12-04 09:59"},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"
+
+
+def test_seats_violations(client, monkeypatch):
+    token = _user_token(monkeypatch)
+    monkeypatch.setattr(app_module.seat_api, "get_violations",
+                        lambda uid: {"status": "ok", "violatedCount": 0,
+                                     "remainCount": 3, "defaultPeriod": ""})
+
+    response = client.get("/api/seats/violations", headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 200
+    assert response.get_json()["remainCount"] == 3
+
+
 

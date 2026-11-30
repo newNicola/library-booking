@@ -295,7 +295,8 @@ def submit_password(attempt_id: str, captcha: str) -> Dict:
             pass
     if result["status"] == "ok":
         try:
-            result["session"] = _finalize_session(attempt.session, result.pop("token"))
+            result["session"] = _finalize_session(
+                attempt.session, result.pop("token"), attempt.user_id)
         except Exception as exc:
             _drop_attempt(attempt.attempt_id)
             return {"status": "error", "message": f"登录成功但建立座位会话失败：{exc}"}
@@ -365,7 +366,8 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     result = _classify_login_response(attempt, resp)
     if result["status"] == "ok":
         try:
-            result["session"] = _finalize_session(attempt.session, result.pop("token"))
+            result["session"] = _finalize_session(
+                attempt.session, result.pop("token"), attempt.user_id)
         except Exception as exc:
             _drop_attempt(attempt.attempt_id)
             return {"status": "error", "message": f"登录成功但建立座位会话失败：{exc}"}
@@ -373,7 +375,30 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     return result
 
 
-def _finalize_session(session: requests.Session, portal_token: str) -> Dict:
+def _extract_profile(portal_html: str, user_id: str) -> Dict:
+    """从门户页尽力提姓名（个人中心常显示“姓名 · 学号”）；提不到留空，
+    预约时前端再请用户补填一次并写回会话。"""
+    name = ""
+    for pattern in (
+        r'"userName"\s*:\s*"([^"]+)"',
+        r'"realName"\s*:\s*"([^"]+)"',
+        r'"name"\s*:\s*"([^"]+)"',
+    ):
+        m = re.search(pattern, portal_html or "")
+        if m:
+            name = m.group(1).strip()
+            break
+    if not name and user_id:
+        m = re.search(
+            r"([\u4e00-\u9fa5]{2,6})\s*[·•]\s*" + re.escape(user_id),
+            portal_html or "",
+        )
+        if m:
+            name = m.group(1)
+    return {"USER_ID": user_id, "USER_NAME": name, "DEPT_NAME": ""}
+
+
+def _finalize_session(session: requests.Session, portal_token: str, user_id: str = "") -> Dict:
     """登录成功后：打开座位应用页建立子系统会话，收 webvpn3 Cookie。
 
     返回可入库的会话数据：Cookie（JSON 列表）、座位应用代理 token、模式。
@@ -402,4 +427,5 @@ def _finalize_session(session: requests.Session, portal_token: str) -> Dict:
         "webvpn_token": ehall_token,
         "network_mode": "webvpn",
         "base_url": f"{WEBVPN_ROOT}/https/{ehall_token}{PROXIED_APP_PATH}",
+        "profile": _extract_profile(resp.text, user_id),
     }

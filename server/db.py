@@ -274,10 +274,25 @@ _BOOKING_FIELDS = (
 
 def insert_booking(payload: dict) -> None:
     values = {f: payload.get(f, "") for f in _BOOKING_FIELDS}
-    cols = ", ".join(_BOOKING_FIELDS)
-    phs = ", ".join(f":{f}" for f in _BOOKING_FIELDS)
+    values["source"] = payload.get("source", "desktop")
+    values["status"] = payload.get("status", "ok")
+    fields = list(_BOOKING_FIELDS) + ["source", "status"]
+    cols = ", ".join(fields)
+    phs = ", ".join(f":{f}" for f in fields)
     with engine.begin() as conn:
         conn.execute(text(f"INSERT INTO bookings ({cols}) VALUES ({phs})"), values)
+
+
+def mark_booking_cancelled(user_id: str, date_str: str, seat_num: str) -> None:
+    """把本地一条已预约记录标为已取消（找不到也不报错）。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE bookings SET status='cancelled' "
+                "WHERE user_id=:u AND date=:d AND seat=:s AND status='ok'"
+            ),
+            {"u": user_id, "d": date_str, "s": seat_num},
+        )
 
 
 def _serialize_row(row) -> dict:

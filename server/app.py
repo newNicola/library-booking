@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta
 
 from flask import Flask, g, jsonify, request, send_from_directory
 
-from . import auth, cas_auth, config, db, session_crypto
+from . import auth, cas_auth, config, db, seat_api, session_crypto
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_DIR, "frontend", "dist")
@@ -259,10 +259,11 @@ def _record_login_failure(user_id: str) -> None:
 def _finish_login(user_id: str, session_data: dict):
     """登录成功：加密会话入库、记活动、签发用户 token。"""
     try:
+        expires_at = datetime.now() + timedelta(days=7)  # 与 CAS rememberMe 信任期对齐
+        session_data["expires_at"] = expires_at.strftime("%Y-%m-%d %H:%M:%S")
         enc = session_crypto.encrypt_session(json.dumps(session_data))
     except RuntimeError as exc:
         return _json({"status": "error", "msg": str(exc)}, 500)
-    expires_at = datetime.now() + timedelta(days=7)  # 与 CAS rememberMe 信任期对齐
     db.save_user_session(
         user_id, enc, session_data.get("webvpn_token", ""),
         session_data.get("network_mode", "webvpn"),
@@ -381,6 +382,145 @@ def api_user_logout():
     db.delete_user_session(g.user_id)
     db.log_activity(g.user_id, "logout", "Web 端退出登录")
     return _json({"status": "ok"})
+
+
+# ---------------------------------------------------------------------------
+# Web 端订座（阶段 3）：楼层 / 分区 / 座位 / 预约 / 取消 / 记录 / 违章
+# ---------------------------------------------------------------------------
+
+def _seat_result(result: dict, status: int = 200):
+    if result.get("status") == "expired":
+        return _json({"status": "fail", "msg": result.get("msg", "登录已过期")}, 401)
+    if result.get("status") != "ok":
+        return _json({"status": "fail", "msg": result.get("msg", "请求失败")}, 400)
+    return _json(result, status)
+
+
+@app.route("/api/seats/floors", methods=["GET"])
+@auth.user_login_required
+def api_seats_floors():
+    try:
+        return _seat_result(seat_api.get_floors(g.user_id))
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+
+
+@app.route("/api/seats/sub-floors", methods=["GET"])
+@auth.user_login_required
+def api_seats_sub_floors():
+    args = request.args.to_dict()
+    try:
+        place_wid = _clean_text(args, "place_wid", 64)
+        date_str = _clean_text(args, "date", 10)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if not place_wid or not date_str:
+        return _json({"status": "fail", "msg": "place_wid 与 date 必填"}, 400)
+    try:
+        return _seat_result(seat_api.get_sub_floors(g.user_id, place_wid, date_str))
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+
+
+@app.route("/api/seats", methods=["GET"])
+@auth.user_login_required
+def api_seats():
+    args = request.args.to_dict()
+    try:
+        place_wid = _clean_text(args, "place_wid", 64)
+        floor_num = _clean_text(args, "floor_num", 64)
+        date_str = _clean_text(args, "date", 10)
+        begin = _clean_text(args, "begin", 5)
+        end = _clean_text(args, "end", 5)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if not all([place_wid, floor_num, date_str, begin, end]):
+        return _json({"status": "fail", "msg": "place_wid、floor_num、date、begin、end 必填"}, 400)
+    try:
+        return _seat_result(seat_api.get_seats(g.user_id, place_wid, floor_num, date_str, begin, end))
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+
+
+@app.route("/api/seats/book", methods=["POST"])
+@auth.user_login_required
+def api_seats_book():
+    data = request.get_json(silent=True) or {}
+    try:
+        params = {
+            "place_wid": _clean_text(data, "place_wid", 64),
+            "floor_wid": _clean_text(data, "floor_wid", 64),
+            "floor_num": _clean_text(data, "floor_num", 64),
+            "place_name": _clean_text(data, "place_name", 128),
+            "seat_wid": _clean_text(data, "seat_wid", 64),
+            "seat_num": _clean_text(data, "seat_num", 64),
+            "date": _clean_text(data, "date", 10),
+            "begin": _clean_text(data, "begin", 5),
+            "end": _clean_text(data, "end", 5),
+            "user_name": _clean_text(data, "user_name", 64),
+            "dept_name": _clean_text(data, "dept_name", 128),
+        }
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    required = ["place_wid", "floor_wid", "floor_num", "seat_wid", "seat_num",
+                "date", "begin", "end"]
+    if not all(params[k] for k in required):
+        return _json({"status": "fail", "msg": "预约参数不完整"}, 400)
+    try:
+        result = seat_api.book_seat(g.user_id, params)
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+    if result.get("status") == "expired":
+        return _json({"status": "fail", "msg": result.get("msg", "登录已过期")}, 401)
+    if result.get("status") == "need_profile":
+        return _json({"status": "need_profile", "msg": result.get("msg", "")}, 400)
+    if result.get("status") != "ok":
+        return _json({"status": "fail", "msg": result.get("msg", "预约失败")}, 400)
+    return _json({"status": "ok", "msg": result.get("msg", "预约成功")})
+
+
+@app.route("/api/seats/records", methods=["GET"])
+@auth.user_login_required
+def api_seats_records():
+    date_str = request.args.get("date", date.today().isoformat())[:10]
+    page = max(1, request.args.get("page", 1, type=int))
+    try:
+        return _seat_result(seat_api.get_records(g.user_id, date_str, page=page))
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+
+
+@app.route("/api/seats/cancel", methods=["POST"])
+@auth.user_login_required
+def api_seats_cancel():
+    data = request.get_json(silent=True) or {}
+    try:
+        wid = _clean_text(data, "wid", 64)
+        ending_date = _clean_text(data, "ending_date", 32)
+        date_str = _clean_text(data, "date", 10)
+        seat_num = _clean_text(data, "seat_num", 64)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if not wid or not ending_date:
+        return _json({"status": "fail", "msg": "wid 与 ending_date 必填"}, 400)
+    try:
+        result = seat_api.cancel_booking(g.user_id, wid, ending_date, date_str, seat_num)
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
+    if result.get("status") == "expired":
+        return _json({"status": "fail", "msg": result.get("msg", "登录已过期")}, 401)
+    if result.get("status") != "ok":
+        return _json({"status": "fail", "msg": result.get("msg", "取消失败")}, 400)
+    return _json({"status": "ok", "msg": result.get("msg", "取消成功")})
+
+
+@app.route("/api/seats/violations", methods=["GET"])
+@auth.user_login_required
+def api_seats_violations():
+    try:
+        return _seat_result(seat_api.get_violations(g.user_id))
+    except seat_api.NoSession as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 401)
 
 
 @app.route("/api/admin/activities", methods=["GET"])
