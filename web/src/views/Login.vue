@@ -32,7 +32,7 @@
         </div>
         <el-form @submit.prevent="submitCaptcha">
           <el-form-item>
-            <el-input v-model="captcha" placeholder="验证码" size="large" inputmode="numeric" clearable @keyup.enter="submitCaptcha" />
+            <el-input v-model="captcha" placeholder="验证码" size="large" inputmode="text" autocapitalize="off" autocorrect="off" autocomplete="off" clearable @keyup.enter="submitCaptcha" />
           </el-form-item>
           <el-button type="primary" size="large" class="full-btn" :loading="loading" @click="submitCaptcha">
             继续
@@ -53,7 +53,7 @@
         </div>
         <el-form @submit.prevent="submitSms">
           <el-form-item>
-            <el-input v-model="captcha" placeholder="图形验证码" size="large" inputmode="numeric" clearable />
+            <el-input v-model="captcha" placeholder="图形验证码" size="large" inputmode="text" autocapitalize="off" autocorrect="off" autocomplete="off" clearable />
           </el-form-item>
           <el-form-item>
             <div class="sms-row">
