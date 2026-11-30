@@ -955,14 +955,15 @@ def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
                 "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                            "*/*;q=0.8"),
             })
-        # TEMP-DIAG 2026-11-30：记下验证通过后回登录页的落点。只记 host+path
-        # 时看不出 ticket 是不是发了、发给了哪个 service；这次把每步的
-        # Location 也记下来（ticket 值打码），看票到底发没发、发给谁。
+        # TEMP-DIAG 2026-11-30：记下验证通过后回登录页的落点。上次的
+        # _diag_url 会把 query 整段截掉，ticket 在 query 里所以看不
+        # 见；这次只把 ticket 的值打码，保留其余 query（能看到票发没
+        # 发、发给了哪个 service），诊断完删除。
         for h in resp.history:
             _loc = re.sub(r"ticket=[^&]*", "ticket=***",
                           h.headers.get("Location", ""))
             log.warning("mfa login hop -> HTTP %s %s loc=%s",
-                        h.status_code, _diag_url(h.url), _diag_url(_loc))
+                        h.status_code, _diag_url(h.url), _loc)
         log.warning("mfa back to login -> HTTP %s final=%s",
                     resp.status_code, _diag_url(resp.url))
         resp.raise_for_status()
