@@ -12,6 +12,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from .api_client import normalize_network_mode
 from .storage import DATA_DIR, atomic_write_json
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "window_height": 700,
     "window_x": None,
     "window_y": None,
+    # 网络模式：auto（启动时探测直连是否通）/ campus（校园网直连）/ webvpn（WebVPN 代理）
+    "network_mode": "auto",
+    # WebVPN 代理 token（目标地址编码，同一站多次登录相同；登录后自动保存）
+    "webvpn_token": "",
 }
 
 
@@ -112,6 +117,14 @@ class Config:
     def window_y(self) -> Optional[int]:
         return self._data.get("window_y")
 
+    @property
+    def network_mode(self) -> str:
+        return normalize_network_mode(self._data.get("network_mode", "auto"))
+
+    @property
+    def webvpn_token(self) -> str:
+        return self._data.get("webvpn_token", "")
+
     # -- setters (persist immediately) --
     def set_date_range_days(self, value: int) -> None:
         self._data["date_range_days"] = min(MAX_DATE_RANGE_DAYS, max(1, int(value)))
@@ -123,6 +136,14 @@ class Config:
 
     def set_show_only_available(self, value: bool) -> None:
         self._data["show_only_available"] = value
+        _save(self._data)
+
+    def set_network_mode(self, value: str) -> None:
+        self._data["network_mode"] = normalize_network_mode(value)
+        _save(self._data)
+
+    def set_webvpn_token(self, value: str) -> None:
+        self._data["webvpn_token"] = value or ""
         _save(self._data)
 
     def set_window_geometry(self, width: int, height: int, x: Optional[int], y: Optional[int]) -> None:

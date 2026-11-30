@@ -29,6 +29,11 @@ DB_NAME = _env("DB_NAME", "library_seat")
 JWT_SECRET = _env("JWT_SECRET", "")
 JWT_EXPIRE_HOURS = int(_env("JWT_EXPIRE_HOURS", "24") or 24)
 
+# -- 用户侧 JWT（Web 端登录态，与后台 admin JWT 分开签发，见 server/auth.py）--
+# 阶段 2 用户登录上线前可不设；一旦设置，必须是 ≥32 字符且与 JWT_SECRET 不同的强随机串。
+USER_JWT_SECRET = _env("USER_JWT_SECRET", "")
+USER_JWT_EXPIRE_HOURS = int(_env("USER_JWT_EXPIRE_HOURS", "24") or 24)
+
 # -- 密钥播种（首次启动写入 app_config，之后以库为准）--
 LICENSE_KEY = _env("LICENSE_KEY", "")
 
@@ -39,6 +44,35 @@ MIN_CLIENT_VERSION = _env("MIN_CLIENT_VERSION", "6.0")
 
 # -- 旧版 /logs 简单页面查看密钥（可选）--
 LOG_VIEW_KEY = _env("LOG_VIEW_KEY", "")
+
+
+def validate_admin_password(password: str) -> None:
+    """播种管理员时的密码强度要求（至少 8 字符）。
+
+    只在 admins 表为空、需要播种首个管理员时调用；已有管理员的部署不受影响。
+    """
+    if len(password or "") < 8:
+        raise RuntimeError(
+            "ADMIN_PASSWORD 过短（至少 8 字符），请改用强密码。"
+        )
+
+
+def validate_runtime_state(license_key: str, admin_count: int) -> None:
+    """启动后（init_db 之后）的运行时校验：密钥与管理员必须已就绪。
+
+    由 server/wsgi.py 在建表/播种完成后调用，缺失则拒绝启动，避免服务
+    以“密钥未配 / 无人能登录后台”的状态对外提供服务。
+    """
+    if not (license_key or "").strip():
+        raise RuntimeError(
+            "LICENSE_KEY 未配置且数据库中无密钥，客户端密钥校验无法工作，"
+            "请配置 LICENSE_KEY 后重启。"
+        )
+    if admin_count <= 0:
+        raise RuntimeError(
+            "admins 表中没有任何管理员账号，请设置 ADMIN_USERNAME/ADMIN_PASSWORD "
+            "后重启播种。"
+        )
 
 
 def validate_production_config() -> None:
@@ -53,4 +87,15 @@ def validate_production_config() -> None:
             "JWT_SECRET 未设置或过短（至少 32 字符）。生产环境必须配置强随机值，"
             "否则后台登录 token 可被伪造，请检查 server/.env。"
         )
+    if USER_JWT_SECRET:
+        if len(USER_JWT_SECRET) < 32:
+            raise RuntimeError(
+                "USER_JWT_SECRET 未设置或过短（至少 32 字符）。生产环境必须配置强随机值，"
+                "否则 Web 端用户登录 token 可被伪造，请检查 server/.env。"
+            )
+        if USER_JWT_SECRET == JWT_SECRET:
+            raise RuntimeError(
+                "USER_JWT_SECRET 必须与 JWT_SECRET 不同，用户 token 与管理员 token "
+                "必须分开签发。"
+            )
 

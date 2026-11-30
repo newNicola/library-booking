@@ -152,3 +152,56 @@ def test_add_announcement_rejects_empty_title(client, monkeypatch):
     assert response.status_code == 400
 
 
+def test_logs_page_closed_without_key(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "LOG_VIEW_KEY", "")
+
+    response = client.get("/logs")
+
+    assert response.status_code == 404
+
+
+def test_logs_page_rejects_wrong_key(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "LOG_VIEW_KEY", "secret-key")
+
+    response = client.get("/logs?key=wrong")
+
+    assert response.status_code == 403
+
+
+def test_logs_page_masks_student_id(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "LOG_VIEW_KEY", "secret-key")
+    monkeypatch.setattr(
+        app_module.db,
+        "list_bookings",
+        lambda page, size, uid, d_from, d_to: (1, [{
+            "created_at": "2026-11-30 08:00:00",
+            "user_name": "测试用户",
+            "user_id": "2023214211506",
+            "dept_name": "信息学院",
+            "place_name": "东校区数字化图书馆",
+            "floor": "三层-东区-C区",
+            "seat": "C-4-08",
+            "date": "2026-12-01",
+            "begin": "08:00",
+            "end": "09:59",
+        }]),
+    )
+
+    response = client.get("/logs?key=secret-key")
+
+    assert response.status_code == 200
+    assert "2023****06" in response.get_data(as_text=True)
+    assert "2023214211506" not in response.get_data(as_text=True)
+
+
+def test_admin_route_rejects_user_token(client, monkeypatch):
+    monkeypatch.setattr(app_module.config, "JWT_SECRET", "j" * 32)
+    monkeypatch.setattr(app_module.config, "USER_JWT_SECRET", "u" * 32)
+    user_token = app_module.auth.make_user_token("2023214211506")
+
+    response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {user_token}"})
+
+    assert response.status_code == 401
+
+
+

@@ -163,6 +163,16 @@ def public_announcements():
     return _json({"status": "ok", "rows": rows})
 
 
+def _mask_user_id(value: str) -> str:
+    """/logs 兜底页展示脱敏：保留前 4 位与后 2 位，中间打码。"""
+    value = str(value or "")
+    if len(value) > 6:
+        return f"{value[:4]}****{value[-2:]}"
+    if len(value) > 1:
+        return f"{value[0]}***"
+    return "***" if value else ""
+
+
 @app.route("/logs", methods=["GET"])
 def logs_html():
     """简易 HTML 兜底查看（后台 SPA 已取代，默认关闭）。"""
@@ -175,7 +185,7 @@ def logs_html():
     _total, rows = db.list_bookings(1, 200, "", "", "")
     tr = "".join(
         f"<tr><td>{escape(str(r['created_at']))}</td>"
-        f"<td>{escape(str(r['user_name']))}<br><small>{escape(str(r['user_id']))}</small></td>"
+        f"<td>{escape(str(r['user_name']))}<br><small>{escape(_mask_user_id(r['user_id']))}</small></td>"
         f"<td>{escape(str(r['dept_name']))}</td>"
         f"<td>{escape(str(r['place_name']))}<br><small>{escape(str(r['floor']))}</small></td>"
         f"<td>{escape(str(r['seat']))}</td>"

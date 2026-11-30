@@ -122,10 +122,31 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now license
 ```
 
-### 6. 防火墙
+### 6. 防火墙与 HTTPS
 
-当前客户端允许直接连接 `http://154.8.220.29:5000`。仍建议后续使用 Nginx/Caddy
-反向代理并配置 HTTPS；升级后公网仅需放行 `443`。
+**不要再让客户端直连 `http://154.8.220.29:5000`。** 密钥、预约日志、封禁查询都走这条
+通道，明文传输会被窃听。正确做法：
+
+1. 按 `server/nginx.example.conf` 配好 Nginx + Certbot（域名 + 证书，见文件头注释）。
+2. 确认 `curl http://你的域名/health` 返回 301 跳到 https，且 `https://你的域名/health` 正常。
+3. 把客户端的 `LIBRARY_CONTROL_SERVER` 改成 `https://你的域名` 后重新打包 exe。
+4. 防火墙只放行 `443`（`80` 仅用于 Certbot 续期与 http→https 跳转）。
+
+在证书就绪之前，客户端仍默认连旧的 http 地址（`lib/control_server.py` 会记一条
+明文告警），这是过渡状态，不是长期方案——翻转默认值为 `https` 的改动，要等证书
+就绪后与客户端新版一起发。
+
+### 7. 启动校验（fail-fast）
+
+生产入口 `server/wsgi.py` 在启动时依次做：建表/播种 → 环境密钥校验 →
+运行时校验。以下任一不满足，服务直接拒绝启动：
+
+- `JWT_SECRET` 少于 32 字符；`USER_JWT_SECRET` 若设置，须 ≥32 字符且与 `JWT_SECRET` 不同。
+- 密钥缺失：`LICENSE_KEY` 未配且数据库 `app_config` 里也没有。
+- 无管理员：`admins` 表为空（播种时 `ADMIN_PASSWORD` 少于 8 字符也会拒绝播种）。
+- 数据库不可用（`init_db` 即失败）。
+
+本地开发用 `python -m server.app` 直接跑，不走上述校验。
 
 ## 后台使用
 
@@ -134,7 +155,7 @@ sudo systemctl enable --now license
 ## 客户端配套改动
 
 客户端在提交预约前调用 `/check_ban` 查询当前学号是否被封禁，封禁则拒绝预约。
-服务端地址通过环境变量统一配置：
+服务端地址通过环境变量统一配置（证书就绪后改成 https，见上节）：
 
 ```ini
 LIBRARY_CONTROL_SERVER=http://154.8.220.29:5000
@@ -145,6 +166,8 @@ LIBRARY_CONTROL_SERVER=http://154.8.220.29:5000
 ## 安全提示
 
 - `.env` 含数据库密码与 JWT 密钥，绝不提交 git（已在 `.gitignore`）。
-- `JWT_SECRET` 必须设强随机值，否则 token 可被伪造。
+- `JWT_SECRET` 必须设强随机值，否则 token 可被伪造；`USER_JWT_SECRET`（Web 端用户
+  token）与它分开签发、不得相同（`server/auth.py` 的 role 校验也会拦截串用）。
+- `/logs` 兜底页默认关闭（不设 `LOG_VIEW_KEY` 时返回 404）；设置后学号仍会脱敏展示。
 - `/check_key`、`/log_booking`、`/check_ban` 仍为兼容接口，公网需要限流；整个站点必须启用 HTTPS。
 - 封禁在客户端提交预约前检查（用户确认的模型），属尽力而为：封禁服务器故障或学号缺失时放行，不影响正常预约。

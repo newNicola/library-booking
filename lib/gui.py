@@ -17,7 +17,19 @@ import ttkbootstrap as ttkb
 from ttkbootstrap.constants import *
 from ttkbootstrap.dialogs import Messagebox
 
-from .api_client import APIClient, FloorInfo, SeatInfo, ViolationInfo, COOKIES_FILE, PROFILE_FILE
+from .api_client import (
+    APIClient,
+    COOKIES_FILE,
+    COOKIES_WEBVPN_FILE,
+    PROFILE_FILE,
+    WEBVPN_ROOT,
+    FloorInfo,
+    SeatInfo,
+    ViolationInfo,
+    build_webvpn_appointment_url,
+    detect_network_mode,
+    extract_webvpn_token,
+)
 from .async_api import ThreadedAPIClient
 from .booking_flow import _BatchBooker
 from .config import Config, MAX_DATE_RANGE_DAYS
@@ -29,6 +41,16 @@ from .widgets import APP_THEME, PALETTE, LogPanel, SeatGrid, StatusBar
 # Alias for shorter usage
 MB = Messagebox
 log = logging.getLogger(__name__)
+
+
+def _dialog_confirmed(result: Optional[str]) -> bool:
+    """判断 okcancel 对话框是否点了确定。
+
+    ttkbootstrap 的 okcancel 返回被点按钮的文字（中文环境下是“确定”/“取消”，
+    英文环境下是 "OK"/"Cancel"），两个都是真值字符串，所以不能用
+    `if not MB.okcancel(...)` 判断——那样点取消也会继续执行。
+    """
+    return result in ("OK", "确定")
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +105,7 @@ class BookingApp:
 
         self._apply_theme(APP_THEME)
         self._build_ui()
+        self._resolve_network_mode()
         self._check_cookie()
         self.root.after(200, self._process_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -210,6 +233,53 @@ class BookingApp:
             background=PALETTE["background"], foreground=PALETTE["text"],
         )
 
+    def _resolve_network_mode(self) -> None:
+        """根据配置确定网络模式：auto 时探测直连是否通。
+
+        在 _check_cookie 之前调用，因为 Cookie 文件与域名都随模式而变。
+        WebVPN 模式没有已保存的 token 时先回落到校园网直连，登录流程仍会
+        按配置走 WebVPN（见 _playwright_login_flow）。
+        """
+        configured = self.config.network_mode
+        if configured == "auto":
+            try:
+                mode = detect_network_mode()
+            except Exception:
+                mode = "campus"
+            self.log(f"网络模式：自动探测到 {mode}（配置为 auto）")
+        else:
+            mode = configured
+        if mode == "webvpn":
+            token = self.config.webvpn_token
+            if token:
+                self.api.set_webvpn_mode(token)
+                self.log("网络模式：WebVPN 代理")
+            else:
+                self.log("WebVPN 模式未保存 token，请先登录一次（本次先用校园网直连）")
+                self.api.set_campus_mode()
+        else:
+            self.api.set_campus_mode()
+
+    def _apply_network_mode(self, mode: str) -> None:
+        """设置里切换网络模式后生效，并尝试加载该模式已保存的会话。"""
+        if mode == "auto":
+            try:
+                mode = detect_network_mode()
+            except Exception:
+                mode = "campus"
+        self.api.session.cookies.clear()
+        self.api._cookie_loaded = False
+        self.api.user_profile = {}
+        if mode == "webvpn" and self.config.webvpn_token:
+            self.api.set_webvpn_mode(self.config.webvpn_token)
+            self.log("网络模式：WebVPN 代理")
+        elif mode == "webvpn":
+            self.log("WebVPN 模式未保存 token，请重新登录")
+            self.api.set_campus_mode()
+        else:
+            self.api.set_campus_mode()
+        self._check_cookie()
+
     def _check_cookie(self) -> None:
         ok = self.threaded_api.load_cookie() and self.threaded_api.load_profile()
         if not ok:
@@ -283,9 +353,20 @@ class BookingApp:
 
             context = browser.new_context()
             page = context.new_page()
+            # 登录走哪个模式按配置决定（而不是按客户端当前模式），否则 WebVPN
+            # 模式第一次登录会因无已保存 token 而进不了 WebVPN 入口
+            configured = self.config.network_mode
+            if configured == "auto":
+                try:
+                    webvpn = detect_network_mode() == "webvpn"
+                except Exception:
+                    webvpn = False
+            else:
+                webvpn = configured == "webvpn"
+            login_url = WEBVPN_ROOT + "/" if webvpn else self._LOGIN_URL
             self.queue.put(("result", "正在打开登录页面..."))
             try:
-                page.goto(self._LOGIN_URL, timeout=20000)
+                page.goto(login_url, timeout=20000)
             except Exception as nav_err:
                 self.queue.put(("result", f"打开登录页面超时 ({nav_err})，请检查网络"))
                 context.close()
@@ -293,24 +374,43 @@ class BookingApp:
                 pw.stop()
                 return
 
-            self.queue.put(("result", "请在浏览器中完成登录，最长等待 120 秒..."))
+            if webvpn:
+                self.queue.put(("result", "请在浏览器中完成 WebVPN 登录（统一身份认证），最长等待 120 秒..."))
+            else:
+                self.queue.put(("result", "请在浏览器中完成登录，最长等待 120 秒..."))
             self.root.after(0, lambda: self.status_bar.set_step("等待登录..."))
 
-            # Poll for ehall cookies — only set after real authentication
+            # Poll for login success：校园网模式等 ehall Cookie，WebVPN 模式等门户地址里的 token
             login_timeout = 120  # seconds
             poll_interval = 2    # seconds
             elapsed = 0
             logged_in = False
+            webvpn_token = ""
+            content_fallback_tried = False
             while elapsed < login_timeout:
                 time.sleep(poll_interval)
                 elapsed += poll_interval
                 try:
-                    cookies = context.cookies()
-                    ehall_cookies = [c for c in cookies if "ehall" in c.get("domain", "")]
-                    if ehall_cookies:
-                        logged_in = True
-                        self.queue.put(("result", "检测到登录成功"))
-                        break
+                    if webvpn:
+                        webvpn_token = extract_webvpn_token(page.url) or ""
+                        if not webvpn_token and not content_fallback_tried:
+                            # 地址栏没有 token 时再看 Cookie：已登录的门户会留下
+                            # webvpn3 域的会话 Cookie，token 从页面里的座位应用链接里找
+                            cookies = context.cookies()
+                            if any("webvpn3" in c.get("domain", "") for c in cookies):
+                                content_fallback_tried = True
+                                webvpn_token = extract_webvpn_token(page.content()) or ""
+                        if webvpn_token:
+                            logged_in = True
+                            self.queue.put(("result", "检测到 WebVPN 登录成功"))
+                            break
+                    else:
+                        cookies = context.cookies()
+                        ehall_cookies = [c for c in cookies if "ehall" in c.get("domain", "")]
+                        if ehall_cookies:
+                            logged_in = True
+                            self.queue.put(("result", "检测到登录成功"))
+                            break
                 except Exception:
                     log.debug("browser context was not ready while polling", exc_info=True)
                 # Update countdown every 10 seconds
@@ -319,7 +419,10 @@ class BookingApp:
                     self.root.after(0, lambda r=remain: self.status_bar.set_step(f"等待登录 ({r}s)..."))
 
             if not logged_in:
-                self.queue.put(("result", "等待超时，请重新登录"))
+                if webvpn:
+                    self.queue.put(("result", "等待超时：未检测到 WebVPN 登录，请确认已在门户完成登录后重试"))
+                else:
+                    self.queue.put(("result", "等待超时，请重新登录（校外请在设置里切换到 WebVPN 代理后重试）"))
                 context.close()
                 browser.close()
                 pw.stop()
@@ -329,11 +432,22 @@ class BookingApp:
             time.sleep(2)
 
             # Navigate to appointment page to get subsystem cookies
+            # WebVPN 模式：必须先打开座位应用页建立子系统会话，否则 /modules/ 接口 403
             self.queue.put(("result", "跳转到预约页面..."))
+            appointment_url = (
+                build_webvpn_appointment_url(webvpn_token)
+                if webvpn
+                else self._APPOINTMENT_URL
+            )
             try:
-                page.goto(self._APPOINTMENT_URL, timeout=15000)
+                page.goto(appointment_url, timeout=15000)
             except Exception:
                 log.warning("appointment page navigation failed", exc_info=True)
+            if webvpn:
+                try:
+                    page.wait_for_selector("text=东校区数字化图书馆", timeout=10000)
+                except Exception:
+                    log.debug("seat app did not confirm load; continuing", exc_info=True)
 
             # Wait for the SPA to render the user-info header before reading it.
             # A fixed sleep is too fragile: the header loads asynchronously, and
@@ -346,17 +460,18 @@ class BookingApp:
             # Get cookies from Playwright context
             pw_cookies = context.cookies()
 
-            # Build flat dict for ehall cookies
+            # Build flat dict for the current mode's cookies
+            domain_key = "webvpn3" if webvpn else "ehall"
             cookies_flat = {}
             for c in pw_cookies:
-                if "ehall" in c.get("domain", ""):
+                if domain_key in c.get("domain", ""):
                     cookies_flat[c["name"]] = c["value"]
 
             if not cookies_flat:
                 # Fallback: try storage_state
                 storage = context.storage_state()
                 for c in storage.get("cookies", []):
-                    if "ehall" in c.get("domain", ""):
+                    if domain_key in c.get("domain", ""):
                         cookies_flat[c["name"]] = c["value"]
 
             if not cookies_flat:
@@ -366,7 +481,11 @@ class BookingApp:
                 pw.stop()
                 return
 
-            write_sensitive_json(COOKIES_FILE, cookies_flat)
+            cookie_file = COOKIES_WEBVPN_FILE if webvpn else COOKIES_FILE
+            write_sensitive_json(cookie_file, cookies_flat)
+            if webvpn and webvpn_token:
+                self.config.set_webvpn_token(webvpn_token)
+                self.api.set_webvpn_mode(webvpn_token)
 
             # Extract user profile from the page DOM
             try:
@@ -1066,9 +1185,9 @@ class BookingApp:
             combinations = len(selected) * len(chosen_slots)
             if not combinations:
                 return
-            if combinations > 10 and not MB.okcancel(
+            if combinations > 10 and not _dialog_confirmed(MB.okcancel(
                 f"即将连续提交 {combinations} 次预约，是否继续？", "确认批量预约", parent=dlg
-            ):
+            )):
                 return
             self._multi_dates = selected
             self._multi_slots = chosen_slots
@@ -1813,7 +1932,7 @@ class BookingApp:
                 msg = "确定要取消这条预约吗？"
             else:
                 msg = f"确定要取消选中的 {len(records)} 条预约吗？"
-            if not MB.okcancel(msg, "确认取消"):
+            if not _dialog_confirmed(MB.okcancel(msg, "确认取消")):
                 return
             self.threaded_api.async_cancel_appointments(records)
             self._records_refresh = _load_records
@@ -1978,7 +2097,7 @@ class BookingApp:
     def _show_settings(self) -> None:
         dlg = ttkb.Toplevel(title="设置")
         dlg.resizable(False, False)
-        w, h = 520, 280
+        w, h = 520, 340
         x = self.root.winfo_x() + max(0, (self.root.winfo_width() - w) // 2)
         y = self.root.winfo_y() + max(0, (self.root.winfo_height() - h) // 2)
         dlg.geometry(f"{w}x{h}+{x}+{y}")
@@ -2003,17 +2122,31 @@ class BookingApp:
                     width=8).pack(side=LEFT)
         ttk.Label(days_frame, text="天", style="Meta.TLabel").pack(side=LEFT, padx=(6, 0))
 
+        ttk.Label(frm, text="网络模式").grid(row=3, column=0, sticky=W, pady=7)
+        mode_labels = {"auto": "自动（推荐）", "campus": "校园网直连", "webvpn": "WebVPN 代理"}
+        mode_var = tk.StringVar(value=mode_labels.get(self.config.network_mode, "自动（推荐）"))
+        mode_combo = ttk.Combobox(frm, textvariable=mode_var, state="readonly",
+                                  values=list(mode_labels.values()), width=16)
+        mode_combo.grid(row=3, column=1, sticky=W, pady=7)
+        ttk.Label(frm, text="自动：启动时探测直连是否通，不通则走 WebVPN；校外用 WebVPN。",
+                  style="Meta.TLabel").grid(row=4, column=0, columnspan=2, sticky=W, pady=(0, 6))
+
         avail_var = tk.BooleanVar(value=self.config.show_only_available)
         ttk.Checkbutton(frm, text="默认仅显示可用座位", variable=avail_var).grid(
-            row=3, column=0, columnspan=2, pady=(10, 6), sticky=W
+            row=5, column=0, columnspan=2, pady=(10, 6), sticky=W
         )
 
         action_bar = ttk.Frame(frm)
-        action_bar.grid(row=4, column=0, columnspan=2, sticky=EW, pady=(18, 0))
+        action_bar.grid(row=6, column=0, columnspan=2, sticky=EW, pady=(18, 0))
 
         def _save() -> None:
             self.config.set_date_range_days(days_var.get())
             self.config.set_show_only_available(avail_var.get())
+            label_to_mode = {v: k for k, v in mode_labels.items()}
+            new_mode = label_to_mode.get(mode_var.get(), "auto")
+            if new_mode != self.config.network_mode:
+                self.config.set_network_mode(new_mode)
+                self._apply_network_mode(new_mode)
             self.show_available_var.set(avail_var.get())
             self.seats_area.set_seats(self.seats, avail_var.get())
             self._update_seat_count()

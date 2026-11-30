@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import unicodedata
+import urllib.parse
 from typing import TYPE_CHECKING
 
 import requests
@@ -18,7 +19,41 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
-CONTROL_SERVER = os.environ.get("LIBRARY_CONTROL_SERVER", "http://154.8.220.29:5000").rstrip("/")
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def validate_control_server_url(url: str, *, strict: bool = False) -> str:
+    """校验控制服务端地址。
+
+    密钥、预约日志、封禁查询都走这个通道，必须用 HTTPS；本地开发（回环地址）
+    例外。strict=True 时任何 http 都直接拒绝（供测试与将来翻转默认值用）；
+    非 strict 时对公网 http 只记一条告警——当前线上部署尚未上 TLS，硬拒会
+    立即打断桌面客户端；翻转默认值要等服务端证书就绪（见 server/nginx.example.conf）。
+    """
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("控制服务端地址未配置")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and (parsed.hostname or "") in _LOOPBACK_HOSTS:
+        return url
+    if parsed.scheme != "http":
+        raise ValueError(f"控制服务端地址协议不支持：{parsed.scheme or url}")
+    if strict:
+        raise ValueError(f"控制服务端必须用 HTTPS，当前为 http：{url}")
+    log.warning(
+        "控制服务端仍走明文 HTTP（%s），密钥与日志存在被窃听风险；"
+        "请尽快为服务端配置 TLS 后改为 https",
+        url,
+    )
+    return url
+
+
+CONTROL_SERVER = validate_control_server_url(
+    os.environ.get("LIBRARY_CONTROL_SERVER", "http://154.8.220.29:5000")
+)
 KEY_SERVER = f"{CONTROL_SERVER}/check_key"
 HEALTH_SERVER = f"{CONTROL_SERVER}/health"
 LOG_SERVER = f"{CONTROL_SERVER}/log_booking"

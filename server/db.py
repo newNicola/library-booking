@@ -136,6 +136,7 @@ def init_db() -> None:
                 text("SELECT 1 FROM admins LIMIT 1")
             ).first()
             if exists is None:
+                config.validate_admin_password(config.ADMIN_PASSWORD)
                 conn.execute(
                     text(
                         "INSERT INTO admins (username, password_hash) "
@@ -448,6 +449,11 @@ def get_admin(username: str):
             {"u": username},
         ).first()
         return row
+
+
+def count_admins() -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT COUNT(*) FROM admins")).scalar() or 0
 
 
 def create_admin(username: str, password_hash: str) -> None:

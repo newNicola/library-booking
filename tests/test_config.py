@@ -29,3 +29,30 @@ def test_sensitive_json_round_trip(tmp_path):
     write_sensitive_json(path, value)
 
     assert read_sensitive_json(path) == value
+
+
+def test_config_network_mode_defaults_to_auto(monkeypatch, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({}), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE", str(path))
+    monkeypatch.setattr(config, "LEGACY_CONFIG_FILE", str(tmp_path / "missing.json"))
+
+    assert config.Config().network_mode == "auto"
+    assert config.Config().webvpn_token == ""
+
+
+def test_config_network_mode_normalizes_and_persists(monkeypatch, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"network_mode": "bogus"}), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE", str(path))
+    monkeypatch.setattr(config, "LEGACY_CONFIG_FILE", str(tmp_path / "missing.json"))
+
+    cfg = config.Config()
+    assert cfg.network_mode == "auto"
+    cfg.set_network_mode("webvpn")
+    assert cfg.network_mode == "webvpn"
+    cfg.set_webvpn_token("d" * 68)
+    assert cfg.webvpn_token == "d" * 68
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["network_mode"] == "webvpn"
+    assert saved["webvpn_token"] == "d" * 68
