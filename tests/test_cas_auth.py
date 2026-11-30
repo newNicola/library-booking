@@ -554,3 +554,183 @@ def test_diag_save_reauth_page_writes_raw_html(tmp_path, monkeypatch):
     finally:
         if os.path.exists(path):
             os.remove(path)
+
+
+# ---------------------------------------------------------------------------
+# 扫码后的多因子认证（MFA）：reAuth 页短信发送 / 验证（复刻 reAuth.js）
+# reAuthParams 与下拉框的结构照真实 reAuth 页（/tmp/reauth_*.html）取样。
+# ---------------------------------------------------------------------------
+
+REAUTH_PAGE_HTML = """
+<html><head><script>
+var reAuthParams = {
+  "isSleepAccount": "0",
+  "reAuthType": "5",
+  "isMultifactor": "true",
+  "service": "https://ehall.hebau.edu.cn/login?portalService=https%3A%2F%2Fehall.hebau.edu.cn%2Findex.html%23%2F",
+  "reAuthUserId": "2023214211506",
+  "pwdEncryptSalt": "EGRSZadDXqMEE55j"
+};
+</script></head><body>
+<a class="dropdown-item changeReAuthTypes" href="javascript:;" onclick="changeReAuthType(this)"
+   id="5" title="今日校园验证码">今日校园验证码</a>
+<a class="dropdown-item changeReAuthTypes" href="javascript:;" onclick="changeReAuthType(this)"
+   id="3" title="短信验证码">短信验证码</a>
+<a class="dropdown-item changeReAuthTypes" href="javascript:;" onclick="changeReAuthType(this)"
+   id="2" title="账号密码">账号密码</a>
+<a class="dropdown-item changeReAuthTypes" href="javascript:;" onclick="changeReAuthType(this)"
+   id="4" title="企业微信验证码">企业微信验证码</a>
+<span>你好，贾延昭</span><span>你本次登录为非可信客户端登录，需完成多因子认证</span>
+</body></html>
+"""
+REAUTH_URL = "https://cas.hebau.edu.cn/authserver/reAuthCheck/reAuthLoginView.do"
+
+
+class MfaFakeSession(QrDirectFakeSession):
+    """扫码提交落到 reAuth 页：短信发送/验证的假 Session。"""
+
+    def __init__(self, qr_statuses=None, seat_app_html=None, sms_send=None):
+        super().__init__(qr_statuses, seat_app_html)
+        self.sms_send = sms_send if sms_send is not None else {
+            "res": "success", "returnMessage": "短信验证码已发送",
+            "mobile": "138****0000", "codeTime": 60}
+
+    def get(self, url, **kwargs):
+        if url.startswith(cas_auth.CAS_ROOT + "/authserver/login") and "?" not in url:
+            # 验证通过后回到登录页（service 在 params 里），CAS 带 ticket 跳回 ehall 门户。
+            # 带 ?service= 的是拉登录页（_load_login_page），走父类分支。
+            return FakeResponse(url=EHALL_PORTAL_URL, text=SEAT_APP_HTML)
+        return super().get(url, **kwargs)
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append((url, dict(data or {})))
+        if "reAuthCheck/changeReAuthType.do" in url:
+            return FakeResponse(url=url, text="",
+                                json_data={"code": 1, "data": {"reAuthType": "3"}})
+        if "dynamicCode/getDynamicCodeByReauth.do" in url:
+            return FakeResponse(url=url, text="", json_data=self.sms_send)
+        if "reAuthCheck/reAuthSubmit.do" in url:
+            if (data or {}).get("dynamicCode") == "123456":
+                return FakeResponse(url=url, text="", json_data={"code": "ok"})
+            return FakeResponse(url=url, text="",
+                                json_data={"code": "reAuth_failed", "msg": "短信验证码错误"})
+        if "authserver/login" in url:
+            # 扫码提交：落到 reAuth 二次确认页
+            return FakeResponse(url=REAUTH_URL, text=REAUTH_PAGE_HTML)
+        raise AssertionError(f"unexpected POST {url}")
+
+
+def _start_qr_to_reauth(monkeypatch, qr_statuses=None, seat_app_html=None, sms_send=None):
+    monkeypatch.setattr(
+        cas_auth.requests, "Session",
+        lambda: MfaFakeSession(qr_statuses, seat_app_html, sms_send))
+    # 测试不往 /tmp 写 reAuth 页（落盘逻辑另有单测覆盖）
+    monkeypatch.setattr(cas_auth, "_diag_save_reauth_page", lambda *a: "")
+    started = cas_auth.start_qr_login(mode="direct")
+    assert started["status"] == "need_qr"
+    attempt = cas_auth.get_attempt(started["attempt_id"])
+    attempt.session.cookies.set("JSESSIONID", "x", domain="ehall.hebau.edu.cn")
+    result = cas_auth.poll_qr_status(started["attempt_id"])
+    assert result["status"] == "need_mfa"
+    return started, attempt
+
+
+def test_parse_reauth_params_reads_page():
+    params = cas_auth._parse_reauth_params(REAUTH_PAGE_HTML)
+    assert params["reAuthUserId"] == "2023214211506"
+    assert params["reAuthType"] == "5"
+    assert params["isMultifactor"] == "true"
+    assert params["service"].startswith("https://ehall.hebau.edu.cn/login")
+    assert {"type": "3", "name": "短信验证码"} in params["methods"]
+    assert len(params["methods"]) == 4
+    assert cas_auth._parse_reauth_params("<html>没有参数</html>") == {}
+
+
+def test_qr_poll_landing_on_reauth_returns_need_mfa(monkeypatch):
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    assert attempt.reauth_params["reAuthUserId"] == "2023214211506"
+    assert attempt.reauth_type == "5"
+    assert {"type": "3", "name": "短信验证码"} in attempt.reauth_types
+    # attempt 仍活着，前端可接着发短信、提交验证码
+    assert cas_auth.get_attempt(started["attempt_id"]) is not None
+
+
+def test_qr_direct_ehall_landing_needs_no_mfa(monkeypatch):
+    # 条件触发：提交后直接到 ehall 的登录不走短信，全程不碰 reAuth/短信接口。
+    started, attempt = _start_qr_with_cookies(monkeypatch, ["1"])
+    result = cas_auth.poll_qr_status(started["attempt_id"])
+    assert result["status"] == "ok"
+    assert result["user_id"] == "2023214211506"
+    assert all("reAuth" not in url and "getDynamicCodeByReauth" not in url
+               for url, _ in attempt.session.posts)
+
+
+def test_mfa_sms_send_switches_type_and_sends(monkeypatch):
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    result = cas_auth.send_mfa_sms(started["attempt_id"])
+    assert result["status"] == "ok"
+    assert "138****0000" in result["message"]
+    assert result["code_time"] == 60
+    posts = {url: payload for url, payload in attempt.session.posts}
+    change_url = next(u for u in posts if "changeReAuthType.do" in u)
+    assert posts[change_url]["reAuthType"] == "3"
+    assert posts[change_url]["isMultifactor"] == "true"
+    send_url = next(u for u in posts if "getDynamicCodeByReauth.do" in u)
+    assert posts[send_url]["userName"] == "2023214211506"
+    assert posts[send_url]["authCodeTypeName"] == "reAuthDynamicCodeType"
+    assert attempt.reauth_type == "3"
+
+
+def test_mfa_sms_send_code_time_fail(monkeypatch):
+    started, _attempt = _start_qr_to_reauth(
+        monkeypatch, ["1"], sms_send={"res": "code_time_fail",
+                                      "returnMessage": "操作过于频繁，请60秒后再试",
+                                      "codeTime": 60})
+    result = cas_auth.send_mfa_sms(started["attempt_id"])
+    assert result["status"] == "error"
+    assert "操作过于频繁" in result["message"]
+    assert result["code_time"] == 60
+
+
+def test_mfa_sms_verify_success_completes_login(monkeypatch):
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    sent = cas_auth.send_mfa_sms(started["attempt_id"])
+    assert sent["status"] == "ok"
+    result = cas_auth.submit_mfa_sms(started["attempt_id"], "123456")
+    assert result["status"] == "ok"
+    assert result["user_id"] == "2023214211506"
+    assert result["session"]["network_mode"] == "direct"
+    assert cas_auth.get_attempt(started["attempt_id"]) is None
+    posts = {url: payload for url, payload in attempt.session.posts}
+    submit_url = next(u for u in posts if "reAuthSubmit.do" in u)
+    payload = posts[submit_url]
+    assert payload["dynamicCode"] == "123456"
+    assert payload["reAuthType"] == "3"
+    assert payload["isMultifactor"] == "true"
+    assert payload["password"] == ""
+    assert payload["skipTmpReAuth"] == "false"
+    assert payload["service"].startswith("https://ehall.hebau.edu.cn/login")
+
+
+def test_mfa_sms_verify_wrong_code_returns_error_and_keeps_attempt(monkeypatch):
+    started, attempt = _start_qr_to_reauth(monkeypatch, ["1"])
+    cas_auth.send_mfa_sms(started["attempt_id"])
+    result = cas_auth.submit_mfa_sms(started["attempt_id"], "000000")
+    assert result["status"] == "error"
+    assert "短信验证码错误" in result["message"]
+    # 码错可以重试：attempt 还在
+    assert cas_auth.get_attempt(started["attempt_id"]) is attempt
+
+
+def test_mfa_sms_send_without_reauth_state_errors(monkeypatch):
+    started, _attempt = _start_qr_with_cookies(monkeypatch, ["3"])
+    result = cas_auth.send_mfa_sms(started["attempt_id"])
+    assert result["status"] == "error"
+    assert "多因子认证" in result["message"]
+
+
+def test_qr_attempt_ttl_is_10_minutes(monkeypatch):
+    # 扫码 + 等短信比密码登录耗时更久，扫码尝试放宽到 10 分钟；密码尝试仍 5 分钟。
+    started, attempt = _start_qr_with_cookies(monkeypatch, ["3"])
+    assert attempt.ttl == cas_auth.QR_ATTEMPT_TTL
+    assert cas_auth.LoginAttempt("2023214211506").ttl == cas_auth.ATTEMPT_TTL

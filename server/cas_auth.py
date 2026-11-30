@@ -36,6 +36,20 @@
    1=已扫码并确认（随即提交表单）、2=已扫码待手机确认、3=已失效；
    提交地址是 {cas}/login?display=qrLogin&service=<service>。
    学号在登录成功后从座位应用页尽力提取（提不到时前端请用户补填一次）。
+8. 扫码后的多因子认证（MFA，2026-11-30 接入）：服务器是云 IP，CAS
+   常把登录判为“非可信客户端”，扫码提交后跳到 reAuthCheck/
+   reAuthLoginView.do 要求二次验证（默认方式是今日校园验证码）。
+   二步验证只在明确落到该页时才触发（条件触发，直接到 ehall 的登录
+   不走短信）。短信这路复刻 reAuth.js：先 POST
+   /reAuthCheck/changeReAuthType.do 切到短信（type=3），再 POST
+   /dynamicCode/getDynamicCodeByReauth.do 发短信
+   （userName=学号，authCodeTypeName=reAuthDynamicCodeType，无需图形
+   验证码），最后 POST /reAuthCheck/reAuthSubmit.do 提交短信码
+   （service/reAuthType/isMultifactor/dynamicCode/skipTmpReAuth=false，
+   仅本次登录），成功后 GET /authserver/login?service=... 跟随跳转
+   到 ehall，再复用 _classify_login_response + _finalize_session。
+   注意这与 dynamicLogin 的短信登录（getDynamicCode.htl）不是同一流程，
+   不要混用。reAuth 页结构见 /tmp/reauth_*.html（诊断时落盘）。
 
 上游错误与凭证错误是两回事：网络异常、上游 403、页面改版、建会话失败
 都属于上游错误（UpstreamError），函数返回 {"status": "error",
@@ -118,6 +132,12 @@ TOKEN_RE = re.compile(r"/https/([0-9a-f]{32,})/")
 PROXIED_APP_PATH = "/qljfwapp/sys/lwAppointmentPublicPlace"
 DEFAULT_SALT = "rjBFAaHsNkKAhpoi"  # 短信验证码接口加密学号用的固定盐（登录页 JS）
 ATTEMPT_TTL = timedelta(minutes=5)
+# 扫码尝试的 TTL（10 分钟）：扫码 + 等短信码比密码登录耗时更久；扫码尝试
+# 不持有密码，且 CAS 侧的二维码 token 自有过期时间，放宽 TTL 不扩大风险。
+QR_ATTEMPT_TTL = timedelta(minutes=10)
+# reAuth 多因子认证：短信验证码在 reAuth.js 里的类型号与短信接口的类别名。
+REAUTH_TYPE_SMS = "3"
+REAUTH_SMS_CODE_TYPE = "reAuthDynamicCodeType"
 
 _AES_ALPHABET = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678"
 
@@ -216,19 +236,24 @@ class LoginAttempt:
         self.form: Dict = {}
         self.password = ""  # 明文在 attempt 存活期间持有，结束时清空（见 _drop_attempt / get_attempt）
         self.created_at = datetime.now()
+        self.ttl = ATTEMPT_TTL
         self.stage = "captcha"  # captcha -> sms -> done
         # 扫码登录用：qrLogin 表单、当前二维码 token、登录成功后暂存的会话
         #（学号提不到时，等前端补填学号后再完成登录）。
         self.qr_form: Dict = {}
         self.qr_uuid = ""
         self.qr_session: Optional[Dict] = None
+        # 扫码后的多因子认证（reAuth）：页里解析到的参数、可选方式、当前方式。
+        self.reauth_params: Dict = {}
+        self.reauth_types: List[Dict] = []
+        self.reauth_type = ""
 
     @property
     def direct(self) -> bool:
         return self.mode == "direct"
 
     def expired(self) -> bool:
-        return datetime.now() - self.created_at > ATTEMPT_TTL
+        return datetime.now() - self.created_at > self.ttl
 
     def captcha_image(self) -> str:
         """取一张新的图形验证码，返回 data URL（JPEG base64）。"""
@@ -630,6 +655,7 @@ def start_qr_login(mode: Optional[str] = None) -> Dict:
     返回 need_qr（带二维码图）或 error（上游错误，不计入密码登录限流）。
     """
     attempt = LoginAttempt("", resolve_mode(mode))
+    attempt.ttl = QR_ATTEMPT_TTL  # 扫码 + 短信二步验证比密码登录耗时更久
     _ATTEMPTS[attempt.attempt_id] = attempt
     try:
         _load_login_page(attempt)
@@ -694,12 +720,204 @@ def _qr_payload(attempt: LoginAttempt) -> Dict[str, str]:
     return payload
 
 
+def _parse_reauth_params(html: str) -> Dict:
+    """解析 reAuth 二次确认页里的 reAuthParams 与可选验证方式。
+
+    页里有一段 `var reAuthParams = {...};`（service、默认 reAuthType、
+    isMultifactor、reAuthUserId=学号）与一个切换方式的下拉框
+    （changeReAuthTypes 链接的 id=类型号、title=方式名，如 3=短信验证码、
+    5=今日校园验证码）。解析不到 reAuthParams 时返回 {}。
+    """
+    text = html or ""
+    params: Dict = {}
+    m = re.search(r"var\s+reAuthParams\s*=\s*(\{(?:[^{}]|\"(?:\\.|[^\"\\])*\")*\})",
+                  text, re.S)
+    if not m:
+        return {}
+    try:
+        import json as _json
+
+        params = _json.loads(m.group(1))
+    except Exception:
+        return {}
+    if not isinstance(params, dict):
+        return {}
+    methods = []
+    for type_id, name in re.findall(
+            r"changeReAuthTypes\"[^>]*?id=\"(\d+)\"[^>]*?title=\"([^\"]+)\"",
+            text, re.S):
+        methods.append({"type": type_id, "name": name})
+    params["methods"] = methods
+    return params
+
+
+def _reauth_change_type(attempt: LoginAttempt, reauth_type: str) -> Dict:
+    """把 reAuth 当前验证方式切到指定类型（复刻 reAuth.js changeReAuthType）。
+
+    POST {cas}/reAuthCheck/changeReAuthType.do，成功时 code==1 且回显
+    data.reAuthType。网络错误抛 UpstreamError，业务失败返回 error。
+    """
+    params = attempt.reauth_params
+    try:
+        resp = attempt.session.post(
+            f"{attempt.cas_base}/reAuthCheck/changeReAuthType.do",
+            data={"isMultifactor": str(params.get("isMultifactor", "true")),
+                  "reAuthType": reauth_type,
+                  "service": params.get("service", "")},
+            timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc, "切换验证方式")) from exc
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"status": "error", "message": "切换验证方式失败：服务端返回异常。",
+                "upstream_error": True}
+    if data.get("code") == 1 and isinstance(data.get("data"), dict):
+        attempt.reauth_type = str(data["data"].get("reAuthType", reauth_type))
+        return {"status": "ok"}
+    message = (data.get("message") or data.get("msg")
+               or "切换验证方式失败，请重新扫码。")
+    return {"status": "error", "message": str(message)}
+
+
+def send_mfa_sms(attempt_id: str) -> Dict:
+    """给一次落在 reAuth 页的扫码登录发短信验证码（复刻 reAuth.js）。
+
+    先把验证方式切到短信（type=3），再 POST
+    {cas}/dynamicCode/getDynamicCodeByReauth.do
+    （userName=学号，authCodeTypeName=reAuthDynamicCodeType，无需图形验证码）。
+    成功返回 ok + 提示文案（带掩码手机号）与 code_time（重发等待秒数）。
+    """
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
+    if not attempt.reauth_params:
+        return {"status": "error", "message": "尚未进入多因子认证，请重新扫码。",
+                "upstream_error": True}
+    if attempt.reauth_type != REAUTH_TYPE_SMS:
+        changed = _reauth_change_type(attempt, REAUTH_TYPE_SMS)
+        if changed["status"] != "ok":
+            return changed
+    try:
+        resp = attempt.session.post(
+            f"{attempt.cas_base}/dynamicCode/getDynamicCodeByReauth.do",
+            data={"userName": str(attempt.reauth_params.get("reAuthUserId", "")),
+                  "authCodeTypeName": REAUTH_SMS_CODE_TYPE},
+            timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"status": "error", "message": _friendly_message(exc, "发送短信验证码"),
+                "upstream_error": True}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"status": "error", "message": "发送短信验证码失败：服务端返回异常。",
+                "upstream_error": True}
+    res = data.get("res")
+    message = str(data.get("returnMessage") or "")
+    if res == "success":
+        if data.get("mobile"):
+            message = message + str(data["mobile"])
+        return {"status": "ok",
+                "message": message or "短信验证码已发送，请查收。",
+                "code_time": int(data.get("codeTime") or 60)}
+    if res == "code_time_fail":
+        return {"status": "error",
+                "message": message or "发送过于频繁，请稍后再试。",
+                "code_time": int(data.get("codeTime") or 60)}
+    return {"status": "error",
+            "message": message or "发送短信验证码失败，请重试。"}
+
+
+def submit_mfa_sms(attempt_id: str, code: str) -> Dict:
+    """提交 reAuth 短信验证码完成扫码登录（复刻 reAuth.js doLogin）。
+
+    POST {cas}/reAuthCheck/reAuthSubmit.do（短信码放 dynamicCode，
+    skipTmpReAuth=false 表示仅本次登录，不把服务器标为可信设备），
+    成功后 GET {cas}/login?service=... 跟随跳转到 ehall，再复用
+    _classify_login_response + _finalize_session 建座位会话。
+    短信码错返回 error（带 CAS 的 msg）；上游异常返回 upstream_error。
+    """
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
+    if not attempt.reauth_params:
+        return {"status": "error", "message": "尚未进入多因子认证，请重新扫码。",
+                "upstream_error": True}
+    params = attempt.reauth_params
+    payload = {
+        "service": params.get("service", ""),
+        "reAuthType": REAUTH_TYPE_SMS,
+        "isMultifactor": str(params.get("isMultifactor", "true")),
+        "password": "",
+        "dynamicCode": (code or "").strip(),
+        "uuid": "",
+        "answer1": "",
+        "answer2": "",
+        "otpCode": "",
+        "skipTmpReAuth": "false",
+    }
+    try:
+        resp = attempt.session.post(
+            f"{attempt.cas_base}/reAuthCheck/reAuthSubmit.do",
+            data=payload, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"status": "error", "message": "提交短信验证码失败：服务端返回异常。",
+                "upstream_error": True}
+    if data.get("code") in ("reAuth_failed", "reAuth_unauthorized"):
+        return {"status": "error",
+                "message": str(data.get("msg") or "短信验证码错误或已过期，请重新输入。")}
+    # 验证通过：浏览器此时会回到 /authserver/login?service=...，CAS 带 ticket
+    # 跳回 ehall；requests 跟随跳转，终点应为 ehall。
+    try:
+        resp = attempt.session.get(
+            f"{attempt.cas_base}/login",
+            params={"service": params.get("service", "")}, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
+    result = _classify_login_response(attempt, resp)
+    if result["status"] != "ok":
+        return {"status": "error",
+                "message": "验证通过但未能进入图书馆系统，请重新扫码。",
+                "upstream_error": True}
+    user_id = str(params.get("reAuthUserId") or "")
+    try:
+        session_data = _finalize_session(
+            attempt.session, result.pop("token", None), user_id, attempt.mode)
+    except UpstreamError as exc:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    except Exception:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": "登录成功但建立座位会话失败，请稍后重试。",
+                "upstream_error": True}
+    user_id = session_data.get("extracted_user_id") or user_id
+    if user_id:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "ok", "session": session_data, "user_id": user_id}
+    attempt.qr_session = session_data
+    return {"status": "need_user_id", "attempt_id": attempt.attempt_id}
+
+
 def poll_qr_status(attempt_id: str) -> Dict:
     """轮询一次扫码状态：待扫码 / 已扫码待确认 / 已失效 / 已确认并登录。
 
     状态 1 时提交扫码表单并建立座位会话；成功返回 ok（带 session 与
     user_id），学号提不到时返回 need_user_id（会话暂存在 attempt 里）。
-    扫码失败不计入密码登录限流。
+    提交后明确落到 reAuth 二次确认页时返回 need_mfa（只在这时才走
+    短信二步验证；直接到 ehall 的登录不经过这里）。扫码失败不计入
+    密码登录限流。
     """
     attempt = get_attempt(attempt_id)
     if attempt is None:
@@ -736,13 +954,24 @@ def poll_qr_status(attempt_id: str) -> Dict:
         log.warning("qr submit failed: HTTP %s", _s)
         return {"status": "error", "message": _friendly_message(exc),
                 "upstream_error": True}
-    result = _classify_login_response(attempt, resp)
-    log.warning("qr classify -> %s", result.get("status"))  # TEMP-DIAG 2026-11-30
     if "reAuth" in (resp.url or ""):
         # TEMP-DIAG 2026-11-30：扫码提交后被 CAS 带到二次确认页，记下页结构
         log.warning("qr reAuth page: %s", _diag_reauth_page(resp.text))
         # TEMP-DIAG 2026-11-30：整页原样存 /tmp，供静态研究找 MFA 端点
         _diag_save_reauth_page(attempt.attempt_id, resp.text)
+        # 二步验证条件触发：只有明确落到 reAuth 页才走短信；直接到 ehall
+        # 的登录不经过这里（见 _classify_login_response 的 ok 判定）。
+        params = _parse_reauth_params(resp.text)
+        if params:
+            attempt.reauth_params = params
+            attempt.reauth_type = str(params.get("reAuthType", ""))
+            attempt.reauth_types = params.get("methods", [])
+            return {"status": "need_mfa", "attempt_id": attempt.attempt_id,
+                    "methods": attempt.reauth_types,
+                    "message": "本次登录需要完成多因子认证，请用短信验证码验证。"}
+        # 页结构解析失败：按旧路处理（二维码失效，让用户刷新重扫）。
+    result = _classify_login_response(attempt, resp)
+    log.warning("qr classify -> %s", result.get("status"))  # TEMP-DIAG 2026-11-30
     if result["status"] == "need_captcha":
         # 扫码提交被打回登录页（uuid 过期等）：按二维码失效处理，让用户刷新重扫。
         return {"status": "qr_expired", "attempt_id": attempt.attempt_id,

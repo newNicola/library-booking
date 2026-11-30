@@ -15,7 +15,27 @@
 
       <!-- 扫码登录 -->
       <div v-if="loginMode === 'qr'">
-        <div v-if="qrStep === 'need_user_id'">
+        <div v-if="qrStep === 'need_mfa'">
+          <p class="step-title">学校要求多因子认证</p>
+          <p class="hint">本次登录被学校识别为非可信客户端，需要短信验证。短信将发到你绑定的手机，平时能直接进的登录不会出现这一步。</p>
+          <el-form @submit.prevent="submitQrMfaSms">
+            <el-form-item>
+              <div class="sms-row">
+                <el-input v-model="smsCode" placeholder="短信验证码" size="large" inputmode="numeric" clearable @keyup.enter="submitQrMfaSms" />
+                <el-button :disabled="smsSent" :loading="smsLoading" @click="sendQrMfaSms">
+                  {{ smsSent ? `${smsCountdown}s 后重发` : '获取短信码' }}
+                </el-button>
+              </div>
+            </el-form-item>
+            <el-button type="primary" size="large" class="full-btn" :loading="loading" @click="submitQrMfaSms">
+              完成登录
+            </el-button>
+            <el-button size="large" class="full-btn" style="margin-top: 12px" @click="refreshQr">
+              重新扫码
+            </el-button>
+          </el-form>
+        </div>
+        <div v-else-if="qrStep === 'need_user_id'">
           <p class="step-title">扫码成功，还差一步</p>
           <p class="hint">没能从学校页面读到你的学号，请手动填一次（只用于本次登录）。</p>
           <el-form @submit.prevent="submitQrUserId">
@@ -117,7 +137,7 @@
 import { computed, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { userLogin, userLoginCaptchaRefresh, userLoginPassword, userLoginSmsSend, userLoginSms, userLoginQrStart, userLoginQrStatus, userLoginQrRefresh, userLoginQrUserId } from '../api'
+import { userLogin, userLoginCaptchaRefresh, userLoginPassword, userLoginSmsSend, userLoginSms, userLoginQrStart, userLoginQrStatus, userLoginQrRefresh, userLoginQrUserId, userLoginQrMfaSmsSend, userLoginQrMfaSmsVerify } from '../api'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
@@ -138,7 +158,7 @@ let countdownTimer = null
 
 // 扫码登录状态
 const qrImage = ref('')
-const qrStep = ref('loading') // loading | waiting | scanned | expired | need_user_id
+const qrStep = ref('loading') // loading | waiting | scanned | expired | need_user_id | need_mfa
 const qrAttemptId = ref('')
 const qrUserId = ref('')
 const qrLoading = ref(false)
@@ -149,6 +169,7 @@ const qrStatusText = computed(() => {
   if (qrStep.value === 'waiting') return '待扫码'
   if (qrStep.value === 'scanned') return '已扫码，请在手机上确认登录'
   if (qrStep.value === 'expired') return '二维码已失效，点刷新重新获取'
+  if (qrStep.value === 'need_mfa') return '需短信验证'
   return ''
 })
 
@@ -192,6 +213,18 @@ async function pollQrStatus() {
       stopQrPolling()
       qrAttemptId.value = data.attempt_id
       qrStep.value = 'need_user_id'
+      return
+    }
+    if (data.status === 'need_mfa') {
+      // 扫码提交后学校明确要求多因子认证：停轮询，进短信二步验证；
+      // 直接到 ehall 的登录不会返回这个状态（条件触发）。
+      stopQrPolling()
+      qrAttemptId.value = data.attempt_id
+      smsCode.value = ''
+      smsSent.value = false
+      if (countdownTimer) clearInterval(countdownTimer)
+      qrStep.value = 'need_mfa'
+      if (data.message) ElMessage.warning(data.message)
       return
     }
     if (data.status === 'need_sms') {
@@ -251,6 +284,53 @@ async function submitQrUserId() {
   }
 }
 
+function startMfaSmsCountdown(seconds) {
+  smsSent.value = true
+  smsCountdown.value = seconds || 60
+  if (countdownTimer) clearInterval(countdownTimer)
+  countdownTimer = setInterval(() => {
+    smsCountdown.value -= 1
+    if (smsCountdown.value <= 0) {
+      clearInterval(countdownTimer)
+      smsSent.value = false
+    }
+  }, 1000)
+}
+
+async function sendQrMfaSms() {
+  smsLoading.value = true
+  try {
+    const data = await userLoginQrMfaSmsSend(qrAttemptId.value)
+    ElMessage.success(data.message || '短信验证码已发送')
+    startMfaSmsCountdown(data.code_time)
+  } finally {
+    smsLoading.value = false
+  }
+}
+
+async function submitQrMfaSms() {
+  if (!smsCode.value) {
+    ElMessage.warning('请输入短信验证码')
+    return
+  }
+  loading.value = true
+  try {
+    const data = await userLoginQrMfaSmsVerify(qrAttemptId.value, smsCode.value)
+    if (data.status === 'ok' && data.token) {
+      finishLogin(data)
+      return
+    }
+    if (data.status === 'need_user_id') {
+      qrAttemptId.value = data.attempt_id
+      qrStep.value = 'need_user_id'
+      return
+    }
+    ElMessage.error(data.msg || '验证失败')
+  } finally {
+    loading.value = false
+  }
+}
+
 function switchMode(mode) {
   if (loginMode.value === mode) return
   stopQrPolling()
@@ -258,7 +338,10 @@ function switchMode(mode) {
   if (mode === 'qr') startQr()
 }
 
-onUnmounted(stopQrPolling)
+onUnmounted(() => {
+  stopQrPolling()
+  if (countdownTimer) clearInterval(countdownTimer)
+})
 startQr()
 
 function finishLogin(data) {

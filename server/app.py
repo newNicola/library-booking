@@ -435,6 +435,43 @@ def api_user_login_qr_refresh():
                   "qr_image": result.get("qr_image", "")})
 
 
+@app.route("/api/user/login/qr/mfa/sms/send", methods=["POST"])
+def api_user_login_qr_mfa_sms_send():
+    """扫码后落到 reAuth 页时，发短信验证码（多因子认证的短信方式）。"""
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    result = cas_auth.send_mfa_sms(attempt_id)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "发送失败")}, 400)
+    return _json({"status": "ok", "message": result.get("message", "短信验证码已发送"),
+                  "code_time": result.get("code_time", 60)})
+
+
+@app.route("/api/user/login/qr/mfa/sms/verify", methods=["POST"])
+def api_user_login_qr_mfa_sms_verify():
+    """提交 reAuth 短信验证码，完成扫码登录。"""
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+        code = _clean_text(data, "code", 16)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    try:
+        result = cas_auth.submit_mfa_sms(attempt_id, code)
+    except Exception:
+        app.logger.exception("user qr mfa sms verify failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    if result.get("status") == "ok":
+        return _finish_login(result.get("user_id", ""), result.get("session") or {},
+                             "Web 端扫码登录成功（短信二步验证）")
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "验证失败")}, 400)
+    return _json({"status": "ok", **{k: v for k, v in result.items() if k != "session"}})
+
+
 @app.route("/api/user/login/qr/user-id", methods=["POST"])
 def api_user_login_qr_user_id():
     """扫码登录成功但学号没从页面提出来时，补填学号完成登录。"""

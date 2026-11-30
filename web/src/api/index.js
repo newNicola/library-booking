@@ -27,6 +27,12 @@ export const userLoginQrRefresh = (attemptId) =>
 export const userLoginQrUserId = (attemptId, userId) =>
   request.post('/user/login/qr/user-id', { attempt_id: attemptId, user_id: userId })
 
+export const userLoginQrMfaSmsSend = (attemptId) =>
+  request.post('/user/login/qr/mfa/sms/send', { attempt_id: attemptId })
+
+export const userLoginQrMfaSmsVerify = (attemptId, code) =>
+  request.post('/user/login/qr/mfa/sms/verify', { attempt_id: attemptId, code })
+
 export const getSession = () => request.get('/user/session')
 
 export const userLogout = () => request.post('/user/logout')

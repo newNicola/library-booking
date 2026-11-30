@@ -458,3 +458,68 @@ def test_user_login_upstream_errors_do_not_count_toward_lockout(client, monkeypa
                                json={"user_id": "upstream-error-user", "password": "pw"})
         assert response.status_code == 400
         assert "学校网关拒绝了服务器的访问" in response.get_json()["msg"]
+
+
+# ---------------------------------------------------------------------------
+# 扫码 MFA 短信路由：/api/user/login/qr/mfa/sms/send|verify
+# ---------------------------------------------------------------------------
+
+def test_qr_mfa_sms_send_ok(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "send_mfa_sms",
+        lambda attempt_id: {"status": "ok", "message": "短信验证码已发送至138****0000",
+                            "code_time": 60})
+
+    response = client.post("/api/user/login/qr/mfa/sms/send",
+                           json={"attempt_id": "a" * 32})
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["status"] == "ok"
+    assert "138****0000" in data["message"]
+    assert data["code_time"] == 60
+
+
+def test_qr_mfa_sms_send_error(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "send_mfa_sms",
+        lambda attempt_id: {"status": "error", "message": "操作过于频繁，请60秒后再试",
+                            "code_time": 60})
+
+    response = client.post("/api/user/login/qr/mfa/sms/send",
+                           json={"attempt_id": "a" * 32})
+
+    assert response.status_code == 400
+    assert "操作过于频繁" in response.get_json()["msg"]
+
+
+def test_qr_mfa_sms_verify_ok_issues_token(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "submit_mfa_sms",
+        lambda attempt_id, code: {"status": "ok",
+                                  "session": {"network_mode": "direct"},
+                                  "user_id": "2023214211506"})
+    monkeypatch.setattr(
+        app_module, "_finish_login",
+        lambda user_id, session_data, note="": app_module._json(
+            {"status": "ok", "token": "tok", "user_id": user_id}))
+
+    response = client.post("/api/user/login/qr/mfa/sms/verify",
+                           json={"attempt_id": "a" * 32, "code": "123456"})
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["token"] == "tok"
+    assert data["user_id"] == "2023214211506"
+
+
+def test_qr_mfa_sms_verify_wrong_code(client, monkeypatch):
+    monkeypatch.setattr(
+        app_module.cas_auth, "submit_mfa_sms",
+        lambda attempt_id, code: {"status": "error", "message": "短信验证码错误"})
+
+    response = client.post("/api/user/login/qr/mfa/sms/verify",
+                           json={"attempt_id": "a" * 32, "code": "000000"})
+
+    assert response.status_code == 400
+    assert "短信验证码错误" in response.get_json()["msg"]
