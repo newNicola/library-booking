@@ -27,6 +27,15 @@
 6. 成功后建立座位会话：direct 模式直接打开 ehall 座位应用页，收
    ehall.hebau.edu.cn 域名 Cookie；webvpn 模式先打开门户页取座位应用的
    代理 token，再打开代理后的座位应用页，收 webvpn3 域名 Cookie。
+7. 扫码登录（2026-11-30 接入，绕过密码与图形验证码）：登录页另有
+   cllt=qrLogin 的表单（#qrLoginForm），字段为 lt/uuid/cllt/dllt/
+   execution/_eventId/rmShown；流程复刻 qrcode.js：
+   GET {cas}/qrCode/getToken?ts=<ms>&uuid=<当前uuid，首次为空> 取 token，
+   GET {cas}/qrCode/getCode?uuid=<token> 取二维码图，
+   每秒轮询 GET {cas}/qrCode/getStatus.htl?ts=<ms>&uuid=<token>：
+   1=已扫码并确认（随即提交表单）、2=已扫码待手机确认、3=已失效；
+   提交地址是 {cas}/login?display=qrLogin&service=<service>。
+   学号在登录成功后从座位应用页尽力提取（提不到时前端请用户补填一次）。
 
 上游错误与凭证错误是两回事：网络异常、上游 403、页面改版、建会话失败
 都属于上游错误（UpstreamError），函数返回 {"status": "error",
@@ -36,6 +45,7 @@
 密码只在内存里走：登录尝试对象持有 requests.Session 与表单状态，密码在
 加密提交后立即从内存清除；任何日志、异常信息里都不出现密码与 Cookie。
 登录尝试只在内存里存 5 分钟，过期即丢弃，不落盘。
+扫码登录不涉及密码：扫码尝试只持有会话与二维码 token，同样 5 分钟过期。
 """
 
 import base64
@@ -207,6 +217,11 @@ class LoginAttempt:
         self.password = ""  # 明文在 attempt 存活期间持有，结束时清空（见 _drop_attempt / get_attempt）
         self.created_at = datetime.now()
         self.stage = "captcha"  # captcha -> sms -> done
+        # 扫码登录用：qrLogin 表单、当前二维码 token、登录成功后暂存的会话
+        #（学号提不到时，等前端补填学号后再完成登录）。
+        self.qr_form: Dict = {}
+        self.qr_uuid = ""
+        self.qr_session: Optional[Dict] = None
 
     @property
     def direct(self) -> bool:
@@ -277,6 +292,11 @@ def _load_login_page(attempt: LoginAttempt) -> None:
             raise UpstreamError("当前会话已登录，无需重复登录。")
         raise UpstreamError("未找到密码登录表单，统一身份认证页面可能已改版。")
     attempt.form = form
+    # 扫码登录表单一并留下（cllt=qrLogin）；没有也不影响密码登录。
+    for candidate in parser.forms:
+        if candidate["inputs"].get("cllt", {}).get("value") == "qrLogin":
+            attempt.qr_form = candidate
+            break
 
 
 def _needs_captcha(attempt: LoginAttempt) -> bool:
@@ -518,6 +538,209 @@ def submit_sms_code(attempt_id: str, code: str) -> Dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# 扫码登录（QR）：复刻登录页 qrcode.js 的协议，不走密码与图形验证码。
+# 尝试对象复用 LoginAttempt（session + 表单 + cas_base + login_url）；
+# 学号在登录成功后才从座位应用页提取，提不到时暂存会话等前端补填。
+# ---------------------------------------------------------------------------
+
+def _qr_get_token(attempt: LoginAttempt, uuid: str = "") -> str:
+    """取二维码 token（即下一个 uuid）。首次传空串，刷新传当前 uuid。"""
+    url = f"{attempt.cas_base}/qrCode/getToken?ts={int(time.time() * 1000)}"
+    try:
+        resp = attempt.session.get(url, params={"uuid": uuid or ""}, timeout=15)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc, "获取扫码二维码")) from exc
+    token = (resp.text or "").strip()
+    if not token:
+        raise UpstreamError("获取扫码二维码失败，请稍后重试。")
+    attempt.qr_uuid = token
+    return token
+
+
+def _qr_get_code(attempt: LoginAttempt) -> str:
+    """取当前 uuid 的二维码图片，返回 data URL。"""
+    try:
+        resp = attempt.session.get(
+            f"{attempt.cas_base}/qrCode/getCode",
+            params={"uuid": attempt.qr_uuid}, timeout=15)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise UpstreamError(_friendly_message(exc, "获取扫码二维码")) from exc
+    content_type = (resp.headers.get("Content-Type") or "image/png").split(";")[0].strip()
+    if not content_type.startswith("image/"):
+        content_type = "image/png"
+    return f"data:{content_type};base64," + base64.b64encode(resp.content).decode()
+
+
+def start_qr_login(mode: Optional[str] = None) -> Dict:
+    """开始一次扫码登录：拉登录页，取 token 与二维码图。
+
+    返回 need_qr（带二维码图）或 error（上游错误，不计入密码登录限流）。
+    """
+    attempt = LoginAttempt("", resolve_mode(mode))
+    _ATTEMPTS[attempt.attempt_id] = attempt
+    try:
+        _load_login_page(attempt)
+    except UpstreamError as exc:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    if not attempt.qr_form:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": "未找到扫码登录表单，统一身份认证页面可能已改版。",
+                "upstream_error": True}
+    try:
+        _qr_get_token(attempt, "")
+        qr_image = _qr_get_code(attempt)
+    except UpstreamError as exc:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    return {"status": "need_qr", "attempt_id": attempt.attempt_id,
+            "qr_image": qr_image}
+
+
+def refresh_qr(attempt_id: str) -> Dict:
+    """给一次在途扫码换一张新的二维码（旧码失效时用）。"""
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
+    try:
+        _qr_get_token(attempt, attempt.qr_uuid)
+        qr_image = _qr_get_code(attempt)
+    except UpstreamError as exc:
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    return {"status": "need_qr", "attempt_id": attempt.attempt_id,
+            "qr_image": qr_image}
+
+
+def _qr_submit_url(attempt: LoginAttempt) -> str:
+    """拼 #qrLoginForm 的提交地址：{cas}/login?display=qrLogin&service=...。
+
+    service 取登录页 URL 里的 service 参数（与 qrcode.js 的做法一致）。
+    """
+    service = ""
+    try:
+        from urllib.parse import parse_qs, quote, urlparse
+
+        service = parse_qs(urlparse(attempt.login_url).query).get("service", [""])[0]
+    except Exception:
+        service = ""
+    base = f"{attempt.cas_base}/login?display=qrLogin"
+    if service:
+        from urllib.parse import quote
+
+        base += f"&service={quote(service, safe='')}"
+    return base
+
+
+def _qr_payload(attempt: LoginAttempt) -> Dict[str, str]:
+    """拼扫码提交表单：按页里解析到的隐藏字段原样提交，只填入当前 uuid。"""
+    payload: Dict[str, str] = {}
+    for name, spec in attempt.qr_form.get("inputs", {}).items():
+        payload[name] = spec["value"]
+    payload["uuid"] = attempt.qr_uuid
+    return payload
+
+
+def poll_qr_status(attempt_id: str) -> Dict:
+    """轮询一次扫码状态：待扫码 / 已扫码待确认 / 已失效 / 已确认并登录。
+
+    状态 1 时提交扫码表单并建立座位会话；成功返回 ok（带 session 与
+    user_id），学号提不到时返回 need_user_id（会话暂存在 attempt 里）。
+    扫码失败不计入密码登录限流。
+    """
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
+    url = f"{attempt.cas_base}/qrCode/getStatus.htl?ts={int(time.time() * 1000)}"
+    try:
+        resp = attempt.session.get(url, params={"uuid": attempt.qr_uuid}, timeout=8)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"status": "error", "message": _friendly_message(exc, "查询扫码状态"),
+                "upstream_error": True}
+    status = (resp.text or "").strip()
+    if status == "2":
+        return {"status": "qr_scanned", "attempt_id": attempt.attempt_id}
+    if status == "3":
+        return {"status": "qr_expired", "attempt_id": attempt.attempt_id}
+    if status != "1":
+        return {"status": "qr_pending", "attempt_id": attempt.attempt_id}
+    try:
+        resp = attempt.session.post(
+            _qr_submit_url(attempt), data=_qr_payload(attempt), timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"status": "error", "message": _friendly_message(exc),
+                "upstream_error": True}
+    result = _classify_login_response(attempt, resp)
+    if result["status"] == "need_captcha":
+        # 扫码提交被打回登录页（uuid 过期等）：按二维码失效处理，让用户刷新重扫。
+        return {"status": "qr_expired", "attempt_id": attempt.attempt_id,
+                "message": "二维码已失效，请刷新后重新扫码。"}
+    if result["status"] == "need_sms":
+        # 新设备/新 IP 也可能在扫码后要求短信：给前端一张图形验证码，
+        # 复用已有的短信步骤（与密码登录的 need_sms 同款处理）。
+        try:
+            result["captcha_image"] = attempt.captcha_image()
+        except Exception:
+            pass
+    if result["status"] != "ok":
+        return result
+    try:
+        session_data = _finalize_session(
+            attempt.session, result.pop("token", None), "", attempt.mode)
+    except UpstreamError as exc:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": str(exc), "upstream_error": True}
+    except Exception:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "error", "message": "登录成功但建立座位会话失败，请稍后重试。",
+                "upstream_error": True}
+    user_id = session_data.get("extracted_user_id") or ""
+    if user_id:
+        _drop_attempt(attempt.attempt_id)
+        return {"status": "ok", "session": session_data, "user_id": user_id}
+    attempt.qr_session = session_data
+    return {"status": "need_user_id", "attempt_id": attempt.attempt_id}
+
+
+def complete_qr_login(attempt_id: str, user_id: str) -> Dict:
+    """学号提不到时的补填入口：用前端传来的学号完成扫码登录。"""
+    attempt = get_attempt(attempt_id)
+    if attempt is None:
+        return {"status": "error", "message": "登录已过期，请重新开始登录。",
+                "upstream_error": True}
+    if not attempt.qr_session:
+        return {"status": "error", "message": "登录会话不存在，请重新扫码。",
+                "upstream_error": True}
+    session_data = attempt.qr_session
+    _drop_attempt(attempt_id)
+    return {"status": "ok", "session": session_data, "user_id": user_id}
+
+
+def _extract_user_id(html: str) -> str:
+    """从登录后的页面尽力提学号（扫码登录用，登录前不知道学号）。
+
+    座位应用页/门户页常显示“姓名 · 学号”或 userId 字段；提不到返回 ""。
+    """
+    text = html or ""
+    for pattern in (
+        r"学号\s*[：:]\s*(\d{10,15})",
+        r"([\u4e00-\u9fa5]{2,6})\s*[·•・]\s*(\d{10,15})",
+        r'"userId"\s*:\s*"(\d{10,15})"',
+        r'"user_id"\s*:\s*"(\d{10,15})"',
+        r'"USER_ID"\s*:\s*"(\d{10,15})"',
+    ):
+        m = re.search(pattern, text)
+        if m:
+            return m.group(m.lastindex or 1)
+    return ""
+
+
 def _extract_profile(portal_html: str, user_id: str) -> Dict:
     """从门户页尽力提姓名（个人中心常显示“姓名 · 学号”）；提不到留空，
     预约时前端再请用户补填一次并写回会话。"""
@@ -574,6 +797,7 @@ def _finalize_session(session: requests.Session, portal_token: Optional[str],
             "network_mode": "direct",
             "base_url": EHALL_APP_BASE,
             "profile": _extract_profile(resp.text, user_id),
+            "extracted_user_id": _extract_user_id(resp.text),
         }
     portal_url = f"{WEBVPN_ROOT}/https/{portal_token}/defaulta/index.html#/"
     try:
@@ -606,4 +830,5 @@ def _finalize_session(session: requests.Session, portal_token: Optional[str],
         "network_mode": "webvpn",
         "base_url": f"{WEBVPN_ROOT}/https/{ehall_token}{PROXIED_APP_PATH}",
         "profile": _extract_profile(resp.text, user_id),
+        "extracted_user_id": _extract_user_id(resp.text),
     }

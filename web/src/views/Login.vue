@@ -7,6 +7,42 @@
     </div>
 
     <el-card class="login-card" shadow="never">
+      <div class="mode-switch">
+        <el-button link :type="loginMode === 'qr' ? 'primary' : 'default'" @click="switchMode('qr')">扫码登录</el-button>
+        <span class="mode-sep">|</span>
+        <el-button link :type="loginMode === 'password' ? 'primary' : 'default'" @click="switchMode('password')">账号密码登录</el-button>
+      </div>
+
+      <!-- 扫码登录 -->
+      <div v-if="loginMode === 'qr'">
+        <div v-if="qrStep === 'need_user_id'">
+          <p class="step-title">扫码成功，还差一步</p>
+          <p class="hint">没能从学校页面读到你的学号，请手动填一次（只用于本次登录）。</p>
+          <el-form @submit.prevent="submitQrUserId">
+            <el-form-item>
+              <el-input v-model="qrUserId" placeholder="学号" size="large" inputmode="numeric" autocomplete="username" clearable @keyup.enter="submitQrUserId" />
+            </el-form-item>
+            <el-button type="primary" size="large" class="full-btn" :loading="loading" @click="submitQrUserId">
+              完成登录
+            </el-button>
+          </el-form>
+        </div>
+        <div v-else>
+          <div class="qr-box">
+            <img v-if="qrImage" :src="qrImage" alt="扫码登录二维码" class="qr-img" />
+            <div v-else class="qr-placeholder">二维码加载中…</div>
+          </div>
+          <p class="qr-status">{{ qrStatusText }}</p>
+          <p class="hint">打开微信或今日校园扫一扫；不用输密码和验证码。</p>
+          <el-button v-if="qrStep === 'expired'" type="primary" size="large" class="full-btn" :loading="qrLoading" @click="refreshQr">
+            刷新二维码
+          </el-button>
+          <el-button v-else link type="primary" :loading="qrLoading" @click="refreshQr">换一张二维码</el-button>
+        </div>
+      </div>
+
+      <!-- 账号密码登录 -->
+      <div v-if="loginMode === 'password'">
       <!-- 步骤 1：学号 + 密码 -->
       <div v-if="step === 1">
         <el-form :model="form" @submit.prevent="submitCredentials">
@@ -72,20 +108,22 @@
           </el-button>
         </el-form>
       </div>
+      </div>
     </el-card>
   </div>
 </template>
 
 <script setup>
-import { reactive, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { userLogin, userLoginCaptchaRefresh, userLoginPassword, userLoginSmsSend, userLoginSms } from '../api'
+import { userLogin, userLoginCaptchaRefresh, userLoginPassword, userLoginSmsSend, userLoginSms, userLoginQrStart, userLoginQrStatus, userLoginQrRefresh, userLoginQrUserId } from '../api'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
 const auth = useAuthStore()
 
+const loginMode = ref('qr') // qr（默认）| password
 const step = ref(1)
 const loading = ref(false)
 const smsLoading = ref(false)
@@ -97,6 +135,131 @@ const captcha = ref('')
 const smsCode = ref('')
 const form = reactive({ userId: '', password: '' })
 let countdownTimer = null
+
+// 扫码登录状态
+const qrImage = ref('')
+const qrStep = ref('loading') // loading | waiting | scanned | expired | need_user_id
+const qrAttemptId = ref('')
+const qrUserId = ref('')
+const qrLoading = ref(false)
+let qrPollTimer = null
+
+const qrStatusText = computed(() => {
+  if (qrStep.value === 'loading') return '正在获取二维码…'
+  if (qrStep.value === 'waiting') return '待扫码'
+  if (qrStep.value === 'scanned') return '已扫码，请在手机上确认登录'
+  if (qrStep.value === 'expired') return '二维码已失效，点刷新重新获取'
+  return ''
+})
+
+function stopQrPolling() {
+  if (qrPollTimer) {
+    clearInterval(qrPollTimer)
+    qrPollTimer = null
+  }
+}
+
+function startQrPolling() {
+  stopQrPolling()
+  qrPollTimer = setInterval(pollQrStatus, 2000)
+}
+
+async function startQr() {
+  qrStep.value = 'loading'
+  qrImage.value = ''
+  try {
+    const data = await userLoginQrStart()
+    qrAttemptId.value = data.attempt_id
+    qrImage.value = data.qr_image || ''
+    qrStep.value = 'waiting'
+    startQrPolling()
+  } catch {
+    // 失败时 request 拦截器已提示；停在失效态，用户可点刷新重试
+    qrStep.value = 'expired'
+  }
+}
+
+async function pollQrStatus() {
+  if (!qrAttemptId.value) return
+  try {
+    const data = await userLoginQrStatus(qrAttemptId.value)
+    if (data.status === 'ok' && data.token) {
+      stopQrPolling()
+      finishLogin(data)
+      return
+    }
+    if (data.status === 'need_user_id') {
+      stopQrPolling()
+      qrAttemptId.value = data.attempt_id
+      qrStep.value = 'need_user_id'
+      return
+    }
+    if (data.status === 'need_sms') {
+      // 扫码后学校仍要求短信：切到账号登录的短信步骤复用
+      stopQrPolling()
+      loginMode.value = 'password'
+      handleResult(data)
+      return
+    }
+    if (data.status === 'qr_scanned') {
+      qrStep.value = 'scanned'
+      return
+    }
+    if (data.status === 'qr_expired') {
+      stopQrPolling()
+      qrStep.value = 'expired'
+      if (data.message) ElMessage.warning(data.message)
+      return
+    }
+    // qr_pending：继续等
+  } catch {
+    // 网络/上游错误：拦截器已提示，停止轮询，用户可点刷新重试
+    stopQrPolling()
+  }
+}
+
+async function refreshQr() {
+  if (!qrAttemptId.value) {
+    startQr()
+    return
+  }
+  qrLoading.value = true
+  try {
+    const data = await userLoginQrRefresh(qrAttemptId.value)
+    qrAttemptId.value = data.attempt_id
+    qrImage.value = data.qr_image || ''
+    qrStep.value = 'waiting'
+    startQrPolling()
+  } catch {
+    qrStep.value = 'expired'
+  } finally {
+    qrLoading.value = false
+  }
+}
+
+async function submitQrUserId() {
+  if (!qrUserId.value) {
+    ElMessage.warning('请输入学号')
+    return
+  }
+  loading.value = true
+  try {
+    const data = await userLoginQrUserId(qrAttemptId.value, qrUserId.value)
+    finishLogin(data)
+  } finally {
+    loading.value = false
+  }
+}
+
+function switchMode(mode) {
+  if (loginMode.value === mode) return
+  stopQrPolling()
+  loginMode.value = mode
+  if (mode === 'qr') startQr()
+}
+
+onUnmounted(stopQrPolling)
+startQr()
 
 function finishLogin(data) {
   auth.setLogin(data.token, data.user_id)
@@ -243,4 +406,10 @@ function backToStep1() {
 .captcha-img { height: 40px; border-radius: 8px; border: 1px solid #e4e7ed; cursor: pointer; }
 .sms-row { display: flex; gap: 8px; width: 100%; }
 .sms-row .el-input { flex: 1; }
+.mode-switch { display: flex; align-items: center; justify-content: center; gap: 4px; margin-bottom: 20px; }
+.mode-sep { color: #dcdfe6; }
+.qr-box { display: flex; align-items: center; justify-content: center; min-height: 220px; margin-bottom: 12px; }
+.qr-img { width: 220px; height: 220px; border-radius: 12px; border: 1px solid #e4e7ed; }
+.qr-placeholder { color: #9aa0ab; font-size: 14px; }
+.qr-status { text-align: center; font-size: 15px; font-weight: 600; margin: 0 0 4px; }
 </style>

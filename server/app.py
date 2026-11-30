@@ -258,7 +258,7 @@ def _record_login_failure(user_id: str) -> None:
     _login_failures.setdefault(user_id, []).append(datetime.now())
 
 
-def _finish_login(user_id: str, session_data: dict):
+def _finish_login(user_id: str, session_data: dict, activity_note: str = "Web 端登录成功"):
     """登录成功：加密会话入库、记活动、签发用户 token。"""
     try:
         expires_at = datetime.now() + timedelta(days=7)  # 与 CAS rememberMe 信任期对齐
@@ -271,7 +271,7 @@ def _finish_login(user_id: str, session_data: dict):
         session_data.get("network_mode", "webvpn"),
         expires_at.strftime("%Y-%m-%d %H:%M:%S"),
     )
-    db.log_activity(user_id, "login", "Web 端登录成功")
+    db.log_activity(user_id, "login", activity_note)
     return _json({
         "status": "ok",
         "token": auth.make_user_token(user_id),
@@ -378,6 +378,83 @@ def api_user_login_sms():
         app.logger.exception("user login sms submit failed")
         return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
     return _handle_login_result(attempt.user_id, result)
+
+
+# ---------------------------------------------------------------------------
+# Web 端扫码登录（CAS 二维码登录，绕过密码与图形验证码）
+# 注意：扫码失败（二维码失效、网络错误等）不计入密码登录限流；
+# 以下路由一律不调用 _record_login_failure。
+# ---------------------------------------------------------------------------
+
+@app.route("/api/user/login/qr/start", methods=["POST"])
+def api_user_login_qr_start():
+    try:
+        result = cas_auth.start_qr_login()
+    except RuntimeError as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 500)
+    except Exception:
+        app.logger.exception("user qr login start failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "获取二维码失败")}, 400)
+    return _json({"status": "ok", "attempt_id": result["attempt_id"],
+                  "qr_image": result.get("qr_image", "")})
+
+
+@app.route("/api/user/login/qr/status", methods=["GET"])
+def api_user_login_qr_status():
+    args = request.args.to_dict()
+    try:
+        attempt_id = _clean_text(args, "attempt_id", 128)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    try:
+        result = cas_auth.poll_qr_status(attempt_id)
+    except Exception:
+        app.logger.exception("user qr login status failed")
+        return _json({"status": "error", "msg": "查询失败，请稍后重试"}, 500)
+    if result.get("status") == "ok":
+        return _finish_login(result.get("user_id", ""), result.get("session") or {},
+                             "Web 端扫码登录成功")
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "扫码失败")}, 400)
+    return _json({"status": "ok", **{k: v for k, v in result.items() if k != "session"}})
+
+
+@app.route("/api/user/login/qr/refresh", methods=["POST"])
+def api_user_login_qr_refresh():
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    result = cas_auth.refresh_qr(attempt_id)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "获取二维码失败")}, 400)
+    return _json({"status": "ok", "attempt_id": result["attempt_id"],
+                  "qr_image": result.get("qr_image", "")})
+
+
+@app.route("/api/user/login/qr/user-id", methods=["POST"])
+def api_user_login_qr_user_id():
+    """扫码登录成功但学号没从页面提出来时，补填学号完成登录。"""
+    data = request.get_json(silent=True) or {}
+    try:
+        attempt_id = _clean_text(data, "attempt_id", 128)
+        user_id = _clean_text(data, "user_id", 64)
+    except (AttributeError, ValueError) as exc:
+        return _json({"status": "fail", "msg": str(exc)}, 400)
+    if not user_id.isdigit() or not 6 <= len(user_id) <= 20:
+        return _json({"status": "fail", "msg": "学号格式错误"}, 400)
+    try:
+        result = cas_auth.complete_qr_login(attempt_id, user_id)
+    except Exception:
+        app.logger.exception("user qr login complete failed")
+        return _json({"status": "error", "msg": "登录失败，请稍后重试"}, 500)
+    if result.get("status") == "error":
+        return _json({"status": "fail", "msg": result.get("message", "登录失败")}, 400)
+    return _finish_login(result.get("user_id", ""), result.get("session") or {},
+                         "Web 端扫码登录成功")
 
 
 @app.route("/api/user/session", methods=["GET"])

@@ -25,6 +25,15 @@ LOGIN_PAGE_HTML = """
   <input type="hidden" name="lt" value="" />
   <input type="hidden" name="execution" value="e1s1" />
 </form>
+<form action="/authserver/login" method="post" id="qrLoginForm">
+  <input type="hidden" name="lt" value="" />
+  <input type="hidden" name="uuid" value="" />
+  <input type="hidden" name="cllt" value="qrLogin" />
+  <input type="hidden" name="dllt" value="generalLogin" />
+  <input type="hidden" name="execution" value="e2s1" />
+  <input type="hidden" name="_eventId" value="submit" />
+  <input type="hidden" name="rmShown" value="1" />
+</form>
 </body></html>
 """
 
@@ -39,13 +48,15 @@ SEAT_APP_HTML = "<html>东校区数字化图书馆</html>"
 
 
 class FakeResponse:
-    def __init__(self, url="", text="", status_code=200, content=None, json_data=None):
+    def __init__(self, url="", text="", status_code=200, content=None, json_data=None,
+                 headers=None):
         self.url = url
         self.text = text
         self.status_code = status_code
         self.content = content if content is not None else text.encode()
         self.history = []
         self._json_data = json_data
+        self.headers = headers or {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -413,3 +424,116 @@ def test_submit_password_403_returns_upstream_error(monkeypatch):
     assert result["status"] == "error"
     assert result.get("upstream_error") is True
     assert "学校网关拒绝了服务器的访问" in result["message"]
+
+
+# ---------------------------------------------------------------------------
+# 扫码登录（QR）：qrcode.js 协议——getToken / getCode / getStatus.htl / 提交表单
+# ---------------------------------------------------------------------------
+
+class QrDirectFakeSession(DirectFakeSession):
+    """扫码登录的假 Session：QR 三个端点 + 座位应用页可含“姓名 · 学号”。"""
+
+    def __init__(self, qr_statuses=None, seat_app_html=None):
+        super().__init__()
+        self.qr_statuses = list(qr_statuses or ["1"])
+        self.seat_app_html = (
+            seat_app_html if seat_app_html is not None
+            else "<html>李四 · 2023214211506 东校区数字化图书馆</html>")
+
+    def get(self, url, **kwargs):
+        if "qrCode/getToken" in url:
+            uuid = (kwargs.get("params") or {}).get("uuid", "")
+            return FakeResponse(url=url, text="qr-token-2" if uuid else "qr-token-1")
+        if "qrCode/getCode" in url:
+            return FakeResponse(url=url, content=b"\x89PNG\r\n\x1a\nfake-qr",
+                                headers={"Content-Type": "image/png"})
+        if "qrCode/getStatus.htl" in url:
+            status = self.qr_statuses.pop(0) if self.qr_statuses else "1"
+            return FakeResponse(url=url, text=status)
+        if url == cas_auth.EHALL_APP_URL:
+            return FakeResponse(url=url, text=self.seat_app_html)
+        return super().get(url, **kwargs)
+
+
+def _start_qr_with_cookies(monkeypatch, qr_statuses=None, seat_app_html=None):
+    monkeypatch.setattr(
+        cas_auth.requests, "Session",
+        lambda: QrDirectFakeSession(qr_statuses, seat_app_html))
+    started = cas_auth.start_qr_login(mode="direct")
+    assert started["status"] == "need_qr"
+    attempt = cas_auth.get_attempt(started["attempt_id"])
+    attempt.session.cookies.set("JSESSIONID", "x", domain="ehall.hebau.edu.cn")
+    return started, attempt
+
+
+def test_qr_login_success_scanned_then_confirmed(monkeypatch):
+    started, attempt = _start_qr_with_cookies(monkeypatch, ["2", "1"])
+    assert started["qr_image"].startswith("data:image/png;base64,")
+    assert attempt.qr_uuid == "qr-token-1"
+    first = cas_auth.poll_qr_status(started["attempt_id"])
+    assert first["status"] == "qr_scanned"
+    second = cas_auth.poll_qr_status(started["attempt_id"])
+    assert second["status"] == "ok"
+    assert second["user_id"] == "2023214211506"
+    assert second["session"]["network_mode"] == "direct"
+    assert cas_auth.get_attempt(started["attempt_id"]) is None
+    # 扫码提交的地址与表单：display=qrLogin + service，uuid 与 qrLogin 字段原样提交
+    url, payload = attempt.session.posts[0]
+    assert "display=qrLogin" in url and "service=" in url
+    assert payload["uuid"] == "qr-token-1"
+    assert payload["cllt"] == "qrLogin"
+    assert payload["execution"] == "e2s1"
+    assert payload["_eventId"] == "submit"
+    assert payload["rmShown"] == "1"
+
+
+def test_qr_login_expired_then_refresh(monkeypatch):
+    started, attempt = _start_qr_with_cookies(monkeypatch, ["3"])
+    result = cas_auth.poll_qr_status(started["attempt_id"])
+    assert result["status"] == "qr_expired"
+    refreshed = cas_auth.refresh_qr(started["attempt_id"])
+    assert refreshed["status"] == "need_qr"
+    assert refreshed["qr_image"].startswith("data:image/png;base64,")
+    assert attempt.qr_uuid == "qr-token-2"
+
+
+def test_qr_login_need_user_id_fallback(monkeypatch):
+    started, _attempt = _start_qr_with_cookies(
+        monkeypatch, ["1"], "<html>东校区数字化图书馆</html>")
+    result = cas_auth.poll_qr_status(started["attempt_id"])
+    assert result["status"] == "need_user_id"
+    done = cas_auth.complete_qr_login(started["attempt_id"], "2023214211506")
+    assert done["status"] == "ok"
+    assert done["user_id"] == "2023214211506"
+    assert done["session"]["network_mode"] == "direct"
+    assert cas_auth.get_attempt(started["attempt_id"]) is None
+
+
+def test_qr_start_without_qr_form(monkeypatch, direct_session):
+    real_load = cas_auth._load_login_page
+
+    def load_without_qr(attempt):
+        real_load(attempt)
+        attempt.qr_form = {}
+
+    monkeypatch.setattr(cas_auth, "_load_login_page", load_without_qr)
+    result = cas_auth.start_qr_login(mode="direct")
+    assert result["status"] == "error"
+    assert result.get("upstream_error") is True
+
+
+def test_extract_user_id_patterns():
+    assert cas_auth._extract_user_id("<html>李四 · 2023214211506</html>") == "2023214211506"
+    assert cas_auth._extract_user_id('{"userId": "2023214211506"}') == "2023214211506"
+    assert cas_auth._extract_user_id("学号：2023214211506") == "2023214211506"
+    assert cas_auth._extract_user_id("<html>东校区数字化图书馆</html>") == ""
+
+
+def test_qr_submit_url_includes_display_and_service():
+    attempt = cas_auth.LoginAttempt("", "direct")
+    attempt.login_url = ("https://cas.hebau.edu.cn/authserver/login"
+                         "?service=https%3A%2F%2Fehall.hebau.edu.cn%2Flogin")
+    attempt.cas_base = "https://cas.hebau.edu.cn/authserver"
+    url = cas_auth._qr_submit_url(attempt)
+    assert url.startswith("https://cas.hebau.edu.cn/authserver/login?display=qrLogin&service=")
+    assert "ehall.hebau.edu.cn" in url
