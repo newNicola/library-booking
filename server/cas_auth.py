@@ -349,7 +349,16 @@ def _classify_login_response(attempt: LoginAttempt, resp: requests.Response) -> 
     ehall 校验，requests 跟随跳转，终点即 ehall 门户/首页）。
     """
     if attempt.direct:
-        if "authserver/login" not in resp.url and "ehall.hebau.edu.cn" in resp.url:
+        # 必须是真的到了 ehall（host 判断），不能只在 URL 里出现 ehall 字样：
+        # 扫码提交后 CAS 可能跳到 reAuthCheck/reAuthLoginView.do，其 query
+        # 里带 ehall 地址，旧的子串判断会误判为登录成功（2026-11-30 实测）。
+        try:
+            from urllib.parse import urlparse
+
+            host = urlparse(resp.url or "").netloc
+        except Exception:
+            host = ""
+        if host == "ehall.hebau.edu.cn" and "authserver/login" not in resp.url:
             return {"status": "ok"}
     else:
         token = _find_token(resp.url, *[h.url for h in resp.history], resp.text)
@@ -556,6 +565,20 @@ def _diag_url(url: str) -> str:
         return "?"
 
 
+def _diag_reauth_page(html: str) -> str:
+    # TEMP-DIAG 2026-11-30：扫码提交后 CAS 跳到 reAuthCheck 页面时，
+    # 记下页里的表单 action、链接与 meta refresh，看浏览器下一步该去哪。
+    # 只记结构，不记任何凭证与 Cookie。诊断完删除。
+    text = re.sub(r"<script[\s\S]*?</script>", " ", html or "")
+    text = re.sub(r"<style[\s\S]*?</style>", " ", text)
+    forms = re.findall(r"<form[^>]*action=[\"']([^\"']+)[\"']", text, re.I)
+    links = re.findall(r"<a[^>]*href=[\"']([^\"']+)[\"']", text, re.I)
+    refresh = re.findall(r"http-equiv=[\"']refresh[\"'][^>]*content=[\"']([^\"']+)[\"']", text, re.I)
+    plain = re.sub(r"<[^>]+>", " ", text)
+    plain = re.sub(r"\s+", " ", plain).strip()[:300]
+    return f"forms={forms} links={links[:5]} refresh={refresh} text={plain!r}"
+
+
 def _qr_get_token(attempt: LoginAttempt, uuid: str = "") -> str:
     """取二维码 token（即下一个 uuid）。首次传空串，刷新传当前 uuid。"""
     url = f"{attempt.cas_base}/qrCode/getToken?ts={int(time.time() * 1000)}"
@@ -700,6 +723,9 @@ def poll_qr_status(attempt_id: str) -> Dict:
                 "upstream_error": True}
     result = _classify_login_response(attempt, resp)
     log.warning("qr classify -> %s", result.get("status"))  # TEMP-DIAG 2026-11-30
+    if "reAuth" in (resp.url or ""):
+        # TEMP-DIAG 2026-11-30：扫码提交后被 CAS 带到二次确认页，记下页结构
+        log.warning("qr reAuth page: %s", _diag_reauth_page(resp.text))
     if result["status"] == "need_captcha":
         # 扫码提交被打回登录页（uuid 过期等）：按二维码失效处理，让用户刷新重扫。
         return {"status": "qr_expired", "attempt_id": attempt.attempt_id,
